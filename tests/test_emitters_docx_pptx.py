@@ -842,6 +842,197 @@ def test_pptx_master_slide_blank_layout_and_ooxml_parts_integrity() -> None:
     ET.fromstring(pres_xml)
 
 
+def test_pptx_vector_svg_commands_xsd_stroke_order_and_arrows() -> None:
+    """Verify full SVG path parsing (H/V/Q/relative/compact), XSD <a:ln> child order, arrows, and transforms."""
+    import xml.etree.ElementTree as ET
+
+    from anyconvert.emitters.pptx import (
+        SlideTransform,
+        parse_svg_path_commands,
+        svg_path_to_pptx_drawingml,
+    )
+
+    # 1. Compact SVG syntax, implicit polylines after M, relative m/l/h/v/q/z
+    cmds_compact = parse_svg_path_commands("M10,20L50,20H70V40l-10,10h-20v-5z")
+    assert [c[0] for c in cmds_compact] == ["M", "L", "L", "L", "L", "L", "L", "Z"]
+    assert cmds_compact[-2] == ("L", (40.0, 45.0))
+
+    cmds_poly = parse_svg_path_commands("M 10 10 30 25 55 15")
+    assert cmds_poly == [("M", (10.0, 10.0)), ("L", (30.0, 25.0)), ("L", (55.0, 15.0))]
+
+    dml_quad = svg_path_to_pptx_drawingml("M 0 0 Q 25 40 50 0", scale=10.0)
+    assert '<a:quadBezTo><a:pt x="250" y="400"/><a:pt x="500" y="0"/></a:quadBezTo>' in dml_quad
+
+    # 2. Strict ISO/IEC 29500-1 CT_LineProperties child order: solidFill -> custDash -> join -> headEnd -> tailEnd
+    arrow_vec = VectorBlock(
+        svg_path="M 20 20 L 180 80",
+        bbox=BoundingBox(20.0, 20.0, 180.0, 80.0),
+        stroke_color=Color(220, 30, 30, 1.0),
+        stroke_width=2.5,
+        line_cap=1,
+        line_join=2,
+        dash_array=[5.0, 2.5],
+    )
+    sp_xml = render_vector_shape(
+        arrow_vec,
+        shape_id=301,
+        head_end="oval",
+        tail_end="triangle",
+        shape_name="CalloutArrow",
+    )
+    wrapped = (
+        '<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
+        f"{sp_xml}</root>"
+    )
+    root = ET.fromstring(wrapped)
+    ns = {
+        "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+        "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+    }
+    cnv_pr = root.find(".//p:cNvPr", ns)
+    assert cnv_pr is not None and cnv_pr.attrib["name"] == "CalloutArrow"
+    ln_el = root.find(".//a:ln", ns)
+    assert ln_el is not None
+    child_tags = [child.tag.split("}")[-1] for child in ln_el]
+    assert child_tags == ["solidFill", "custDash", "bevel", "headEnd", "tailEnd"]
+
+    # 3. Invisible no-fill / no-stroke vector returns empty string
+    invisible = VectorBlock(svg_path="M 0 0 L 10 10 Z", bbox=BoundingBox(0, 0, 10, 10))
+    assert render_vector_shape(invisible, shape_id=99) == ""
+
+    # 4. Degenerate 0x0 bbox falls back to computed path bounds
+    no_bbox_vec = VectorBlock(
+        svg_path="M 40 50 L 140 50",
+        bbox=BoundingBox(0.0, 0.0, 0.0, 0.0),
+        stroke_color=Color(0, 0, 255, 1.0),
+        stroke_width=2.0,
+    )
+    sp_no_bbox = render_vector_shape(no_bbox_vec, shape_id=302)
+    assert '<a:off x="508000" y="635000"/>' in sp_no_bbox  # 40*12700, 50*12700
+    assert '<a:ext cx="1270000" cy="12700"/>' in sp_no_bbox  # w=100pt, h=max(0,1)=1pt
+
+    # 5. SlideTransform coherently transforms BOTH bbox and local SVG path coordinates
+    xform = SlideTransform(scale=0.5, offset_x_pt=20.0, offset_y_pt=10.0)
+    sp_scaled = render_vector_shape(arrow_vec, shape_id=303, transform=xform)
+    # origin_x = 20*0.5 + 20 = 30pt (381000 EMU), origin_y = 20*0.5 + 10 = 20pt (254000 EMU)
+    assert '<a:off x="381000" y="254000"/>' in sp_scaled
+    # size = 160*0.5=80pt (1016000 EMU), 60*0.5=30pt (381000 EMU); local endpoint = 8000x3000
+    assert '<a:ext cx="1016000" cy="381000"/>' in sp_scaled
+    assert '<a:lnTo><a:pt x="8000" y="3000"/></a:lnTo>' in sp_scaled
+
+
+def test_pptx_annotated_slide_z_order_and_pdf_end_to_end() -> None:
+    """Verify foreground/background vector z-order layering and full PDF-to-PPTX pen markup export."""
+    from anyconvert.api import convert_bytes
+    from anyconvert.emitters.pptx import classify_vector_block, is_foreground_annotation
+
+    bg_panel = VectorBlock(
+        svg_path="M 40 40 L 680 40 L 680 500 L 40 500 Z",
+        bbox=BoundingBox(40.0, 40.0, 680.0, 500.0),
+        fill_color=Color(235, 240, 248, 1.0),
+        stroke_color=Color(180, 195, 220, 1.0),
+        stroke_width=1.0,
+    )
+    highlighter = VectorBlock(
+        svg_path="M 70 95 L 250 95 L 250 120 L 70 120 Z",
+        bbox=BoundingBox(70.0, 95.0, 250.0, 120.0),
+        fill_color=Color(255, 255, 0, 1.0),
+        fill_alpha=0.35,
+        stroke_color=None,
+    )
+    pen_markup = VectorBlock(
+        svg_path="M 100 180 C 150 140 220 220 280 175",
+        bbox=BoundingBox(100.0, 140.0, 280.0, 220.0),
+        fill_color=None,
+        stroke_color=Color(210, 20, 20, 1.0),
+        stroke_width=2.5,
+        line_cap=1,
+    )
+    underline = VectorBlock(
+        svg_path="M 70 130 H 240",
+        bbox=BoundingBox(70.0, 130.0, 240.0, 130.0),
+        fill_color=None,
+        stroke_color=Color(20, 80, 200, 1.0),
+        stroke_width=1.5,
+    )
+
+    assert classify_vector_block(bg_panel) == "closed_shape"
+    assert not is_foreground_annotation(bg_panel)
+    assert classify_vector_block(highlighter) == "highlighter"
+    assert is_foreground_annotation(highlighter)
+    assert classify_vector_block(pen_markup) == "pen_stroke"
+    assert is_foreground_annotation(pen_markup)
+    assert classify_vector_block(underline) == "underline"
+    assert is_foreground_annotation(underline)
+
+    para = Paragraph(
+        runs=[TextRun("Annotated Heading", "Calibri", 20.0, Color.black())],
+        bbox=BoundingBox(70.0, 95.0, 300.0, 125.0),
+    )
+    png_data = encode_gray_png(2, 2, b"\x00\xFF\x00\xFF")
+    img = ImageBlock(png_bytes=png_data, bbox=BoundingBox(350.0, 100.0, 500.0, 220.0), alt_text="Figure")
+
+    # Input blocks intentionally place foreground strokes BEFORE text to verify emitter re-layering
+    page = DocumentPage(1, 720.0, 540.0, blocks=[pen_markup, underline, highlighter, para, img, bg_panel])
+    pptx_bytes = PptxEmitter().emit(DocumentIR(pages=[page]))
+
+    pkg = OPCPackage.parse(pptx_bytes)
+    pkg.validate_relationships()
+    slide_xml = pkg.get_part("ppt/slides/slide1.xml").content.decode("utf-8")
+
+    # Layer ordering: bg_panel (EBF0F8) -> Picture -> TextBox (Annotated Heading) -> pen/underline/highlighter
+    idx_bg = slide_xml.find("EBF0F8")
+    idx_img = slide_xml.find("<p:pic>")
+    idx_txt = slide_xml.find("Annotated Heading")
+    idx_pen = slide_xml.find("D21414")
+    idx_underline = slide_xml.find("1450C8")
+    idx_highlight = slide_xml.find("FFFF00")
+
+    assert 0 < idx_bg < idx_img < idx_txt < idx_pen
+    assert idx_txt < idx_underline
+    assert idx_txt < idx_highlight
+
+    # End-to-end synthetic annotated PDF conversion -> PPTX
+    stream = (
+        b"BT /F1 18 Tf 72 460 Td (Quarterly Review) Tj ET\n"
+        b"0.15 0.35 0.75 rg 70 400 200 40 re f\n"
+        b"0.9 0.1 0.1 RG 3 w 1 J 100 350 m 160 390 220 310 290 360 c S\n"
+    )
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 720 540] "
+            b"/Contents 4 0 R /Resources << /Font << /F1 << /Type /Font "
+            b"/Subtype /Type1 /BaseFont /Helvetica >> >> >> >>\nendobj\n"
+        ),
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"endstream\nendobj\n",
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offs = [0]
+    for obj in objs:
+        offs.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for o in offs[1:]:
+        buf.extend(f"{o:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+
+    e2e_pptx = convert_bytes(bytes(buf), output_format="pptx", mode="canvas")
+    e2e_pkg = OPCPackage.parse(e2e_pptx)
+    e2e_pkg.validate_relationships()
+    e2e_slide = e2e_pkg.get_part("ppt/slides/slide1.xml").content.decode("utf-8")
+    assert "Quarterly Review" in e2e_slide
+    assert "<a:custGeom>" in e2e_slide
+    assert "<a:cubicBezTo>" in e2e_slide
+    assert 'cap="rnd"' in e2e_slide
+
+
+
 
 
 

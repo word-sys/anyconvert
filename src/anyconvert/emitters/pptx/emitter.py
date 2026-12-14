@@ -16,7 +16,10 @@ from anyconvert.emitters.base import (
     pt_to_hundredth_pt,
     xml_escape,
 )
-from anyconvert.emitters.pptx.shapes import render_vector_shape
+from anyconvert.emitters.pptx.shapes import (
+    is_foreground_annotation,
+    render_vector_shape,
+)
 from anyconvert.emitters.pptx.slides import (
     SlideDimensions,
     SlideTransform,
@@ -257,14 +260,60 @@ class PptxEmitter(BaseEmitter):
         slide_w = slide_dims.width_pt if slide_dims is not None else page.width
         slide_h = slide_dims.height_pt if slide_dims is not None else page.height
 
-        # If header or footer present, render them
+        # Partition blocks into z-order layers so opaque background shapes sit behind
+        # text/images while pen strokes, arrows, underlines, and translucent highlighters
+        # sit cleanly in front of slide content.
+        bg_vectors: List[VectorBlock] = []
+        fg_vectors: List[VectorBlock] = []
+        images: List[ImageBlock] = []
+        content_blocks: List[BlockNode] = []
+
+        for block in page.blocks:
+            if isinstance(block, VectorBlock):
+                if is_foreground_annotation(block):
+                    fg_vectors.append(block)
+                else:
+                    bg_vectors.append(block)
+            elif isinstance(block, ImageBlock):
+                images.append(block)
+            else:
+                content_blocks.append(block)
+
+        # Layer 1: Opaque filled background vector shapes
+        for vec in bg_vectors:
+            vec_xml = self._render_vector_shape(
+                vec=vec,
+                shape_id=shape_id,
+                slide_width=slide_w,
+                slide_height=slide_h,
+                transform=xform,
+            )
+            if vec_xml:
+                shape_elements.append(vec_xml)
+                shape_id += 1
+
+        # Layer 2: Slide raster images
+        for img_blk in images:
+            pic_xml = self._render_image_shape(
+                img=img_blk,
+                pkg=pkg,
+                slide_num=slide_num,
+                shape_id=shape_id,
+                slide_image_rels=slide_image_rels,
+                global_image_counter=global_image_counter,
+                transform=xform,
+            )
+            shape_elements.append(pic_xml)
+            shape_id += 1
+
+        # Layer 3: Header, paragraphs, tables, and footer
         if page.header:
             for p in page.header.content:
                 shape_xml = self._render_paragraph_shape(p, shape_id=shape_id, transform=xform)
                 shape_elements.append(shape_xml)
                 shape_id += 1
 
-        for block in page.blocks:
+        for block in content_blocks:
             if isinstance(block, Paragraph):
                 shape_xml = self._render_paragraph_shape(block, shape_id=shape_id, transform=xform)
                 shape_elements.append(shape_xml)
@@ -273,52 +322,24 @@ class PptxEmitter(BaseEmitter):
                 tbl_xml = self._render_table_shape(block, shape_id=shape_id, transform=xform)
                 shape_elements.append(tbl_xml)
                 shape_id += 1
-            elif isinstance(block, ImageBlock):
-                pic_xml = self._render_image_shape(
-                    img=block,
-                    pkg=pkg,
-                    slide_num=slide_num,
-                    shape_id=shape_id,
-                    slide_image_rels=slide_image_rels,
-                    global_image_counter=global_image_counter,
-                    transform=xform,
-                )
-                shape_elements.append(pic_xml)
-                shape_id += 1
-            elif isinstance(block, VectorBlock):
-                vec_to_render = (
-                    block
-                    if xform.is_identity
-                    else VectorBlock(
-                        svg_path=block.svg_path,
-                        bbox=xform.map_bbox(block.bbox),
-                        fill_color=block.fill_color,
-                        stroke_color=block.stroke_color,
-                        stroke_width=max(0.25, xform.map_pt(block.stroke_width)),
-                        fill_rule=block.fill_rule,
-                        fill_alpha=block.fill_alpha,
-                        stroke_alpha=block.stroke_alpha,
-                        line_cap=block.line_cap,
-                        line_join=block.line_join,
-                        miter_limit=block.miter_limit,
-                        dash_array=list(block.dash_array),
-                        dash_phase=block.dash_phase,
-                    )
-                )
-                vec_xml = self._render_vector_shape(
-                    vec=vec_to_render,
-                    shape_id=shape_id,
-                    slide_width=slide_w,
-                    slide_height=slide_h,
-                )
-                if vec_xml:
-                    shape_elements.append(vec_xml)
-                    shape_id += 1
 
         if page.footer:
             for p in page.footer.content:
                 shape_xml = self._render_paragraph_shape(p, shape_id=shape_id, transform=xform)
                 shape_elements.append(shape_xml)
+                shape_id += 1
+
+        # Layer 4: Foreground pen annotations, arrows, underlines, and translucent highlighters
+        for vec in fg_vectors:
+            vec_xml = self._render_vector_shape(
+                vec=vec,
+                shape_id=shape_id,
+                slide_width=slide_w,
+                slide_height=slide_h,
+                transform=xform,
+            )
+            if vec_xml:
+                shape_elements.append(vec_xml)
                 shape_id += 1
 
         shapes_joined = "\n".join(shape_elements)
@@ -355,9 +376,16 @@ class PptxEmitter(BaseEmitter):
         shape_id: int,
         slide_width: float,
         slide_height: float,
+        transform: Optional[SlideTransform] = None,
     ) -> str:
         """Render a VectorBlock into a PresentationML shape (<p:sp>)."""
-        return render_vector_shape(vec, shape_id, slide_width, slide_height)
+        return render_vector_shape(
+            vec,
+            shape_id,
+            slide_width,
+            slide_height,
+            transform=transform,
+        )
 
     def _render_paragraph_shape(
         self,
