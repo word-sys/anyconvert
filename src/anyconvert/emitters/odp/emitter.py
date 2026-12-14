@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime
 from typing import Dict, List, Optional, Set, Tuple
-import xml.etree.ElementTree as ET
 
 from anyconvert.common.color import Color
 from anyconvert.common.geometry import BoundingBox
@@ -16,8 +15,11 @@ from anyconvert.emitters.base import (
 )
 from anyconvert.emitters.odp.content import (
     OdpSlideLayoutSpec,
+    build_odp_master_page_xml,
     build_odp_page_layout_xml,
     build_odp_slide_layouts,
+    format_odf_cm,
+    is_foreground_annotation,
     render_vector_path_odp,
 )
 from anyconvert.exceptions import SerializationError
@@ -25,13 +27,9 @@ from anyconvert.ir.model import (
     Alignment,
     BlockNode,
     DocumentIR,
-    DocumentPage,
-    HeadingLevel,
     ImageBlock,
     Paragraph,
     Table,
-    TableCell,
-    TableRow,
     TextRun,
     VectorBlock,
 )
@@ -46,7 +44,8 @@ from anyconvert.packaging.odf import (
     MIMETYPE_ODP,
     ODFPackage,
 )
-
+from anyconvert.pdf.filters.jpx import jpx_to_rgba
+from anyconvert.utils.png import encode_rgba_png
 
 _ALIGN_MAP: Dict[Alignment, str] = {
     Alignment.LEFT: "left",
@@ -59,6 +58,22 @@ _ALIGN_MAP: Dict[Alignment, str] = {
 def _color_to_odf(color: Color) -> str:
     """Format Color as an ODF #RRGGBB hex string."""
     return f"#{color_to_hex(color)}"
+
+
+def _build_font_face_decls_xml(used_fonts: Optional[Set[str]] = None) -> str:
+    """Build OASIS ODF <office:font-face-decls> block for declared font families."""
+    fonts = sorted(used_fonts) if used_fonts else ["Helvetica"]
+    entries = [
+        f'    <style:font-face style:name="{xml_escape(font)}" svg:font-family="{xml_escape(font)}"/>'
+        for font in fonts
+    ]
+    return "\n".join(
+        [
+            "  <office:font-face-decls>",
+            *entries,
+            "  </office:font-face-decls>",
+        ]
+    )
 
 
 class OdpEmitter(BaseEmitter):
@@ -84,17 +99,19 @@ class OdpEmitter(BaseEmitter):
         pkg = ODFPackage(mimetype=MIMETYPE_ODP)
 
         layouts, page_master_names = build_odp_slide_layouts(doc_ir.pages)
+        used_fonts: Set[str] = set()
 
         # 1. Build content.xml with presentation slides
         content_xml = self._build_content_xml(
             doc_ir=doc_ir,
             pkg=pkg,
             page_master_names=page_master_names,
+            used_fonts=used_fonts,
         )
         pkg.add_part("content.xml", content_xml, media_type=MEDIA_TYPE_TEXT_XML)
 
-        # 2. Build styles.xml (dynamic slide dimensions and orientations)
-        styles_xml = self._build_styles_xml(layouts=layouts)
+        # 2. Build styles.xml (dynamic slide dimensions, orientations, master pages, font decls)
+        styles_xml = self._build_styles_xml(layouts=layouts, used_fonts=used_fonts)
         pkg.add_part("styles.xml", styles_xml, media_type=MEDIA_TYPE_TEXT_XML)
 
         # 3. Build meta.xml
@@ -108,16 +125,28 @@ class OdpEmitter(BaseEmitter):
         doc_ir: DocumentIR,
         pkg: ODFPackage,
         page_master_names: Optional[List[str]] = None,
+        used_fonts: Optional[Set[str]] = None,
     ) -> bytes:
-        """Generate content.xml with automatic styles and presentation slides."""
+        """Generate content.xml with automatic styles and z-ordered presentation slides."""
         auto_styles: List[str] = []
         slide_elements: List[str] = []
+        font_set = used_fonts if used_fonts is not None else set()
 
-        # Default drawing page style and graphic style
-        auto_styles.append('  <style:style style:name="dp1" style:family="drawing-page"/>')
+        # Default drawing page style and tight-bounded graphic style
+        auto_styles.append(
+            '  <style:style style:name="dp1" style:family="drawing-page">\n'
+            '    <style:drawing-page-properties presentation:background-visible="true" '
+            'presentation:background-objects-visible="true" '
+            'presentation:display-footer="false" '
+            'presentation:display-page-number="false" '
+            'presentation:display-date-time="false"/>\n'
+            '  </style:style>'
+        )
         auto_styles.append(
             '  <style:style style:name="gr1" style:family="graphic">\n'
-            '    <style:graphic-properties draw:fill="none" draw:stroke="none"/>\n'
+            '    <style:graphic-properties draw:fill="none" draw:stroke="none" '
+            'fo:padding-top="0cm" fo:padding-bottom="0cm" '
+            'fo:padding-left="0cm" fo:padding-right="0cm"/>\n'
             '  </style:style>'
         )
 
@@ -130,8 +159,53 @@ class OdpEmitter(BaseEmitter):
         for page_idx, page in enumerate(doc_ir.pages):
             page_num = page_idx + 1
             shapes_xml: List[str] = []
+            shape_counter = [1]
 
-            # If header/footer present, add as text shapes
+            def _next_shape_id() -> int:
+                sid = shape_counter[0]
+                shape_counter[0] += 1
+                return sid
+
+            bg_vectors: List[VectorBlock] = []
+            fg_vectors: List[VectorBlock] = []
+            images: List[ImageBlock] = []
+            content_blocks: List[BlockNode] = []
+
+            for block in page.blocks:
+                if isinstance(block, VectorBlock):
+                    if is_foreground_annotation(block):
+                        fg_vectors.append(block)
+                    else:
+                        bg_vectors.append(block)
+                elif isinstance(block, ImageBlock):
+                    images.append(block)
+                else:
+                    content_blocks.append(block)
+
+            # Layer 1: Background / filled vector artwork
+            for vec in bg_vectors:
+                v_xml = self._render_vector_shape(
+                    vec=vec,
+                    auto_styles=auto_styles,
+                    shape_id=shape_counter[0],
+                    slide_width=page.width,
+                    slide_height=page.height,
+                )
+                if v_xml:
+                    shapes_xml.append(v_xml)
+                    shape_counter[0] += 1
+
+            # Layer 2: Raster and SVG images
+            for img in images:
+                shapes_xml.append(
+                    self._render_image_shape(
+                        img=img,
+                        pkg=pkg,
+                        image_counter=image_counter,
+                    )
+                )
+
+            # Layer 3: Header, body paragraphs/tables, and footer text shapes
             if page.header:
                 for p in page.header.content:
                     shapes_xml.append(
@@ -140,10 +214,13 @@ class OdpEmitter(BaseEmitter):
                             auto_styles=auto_styles,
                             p_style_map=p_style_map,
                             t_style_map=t_style_map,
+                            used_fonts=font_set,
+                            page_num=page_num,
+                            shape_idx=_next_shape_id(),
                         )
                     )
 
-            for block in page.blocks:
+            for block in content_blocks:
                 if isinstance(block, Paragraph):
                     shapes_xml.append(
                         self._render_paragraph_shape(
@@ -151,6 +228,9 @@ class OdpEmitter(BaseEmitter):
                             auto_styles=auto_styles,
                             p_style_map=p_style_map,
                             t_style_map=t_style_map,
+                            used_fonts=font_set,
+                            page_num=page_num,
+                            shape_idx=_next_shape_id(),
                         )
                     )
                 elif isinstance(block, Table):
@@ -162,27 +242,11 @@ class OdpEmitter(BaseEmitter):
                             t_style_map=t_style_map,
                             col_style_map=col_style_map,
                             cell_style_map=cell_style_map,
+                            used_fonts=font_set,
+                            page_num=page_num,
+                            shape_idx=_next_shape_id(),
                         )
                     )
-                elif isinstance(block, ImageBlock):
-                    shapes_xml.append(
-                        self._render_image_shape(
-                            img=block,
-                            pkg=pkg,
-                            image_counter=image_counter,
-                        )
-                    )
-                elif isinstance(block, VectorBlock):
-                    shape_id = len(shapes_xml) + 1
-                    v_xml = self._render_vector_shape(
-                        vec=block,
-                        auto_styles=auto_styles,
-                        shape_id=shape_id,
-                        slide_width=page.width,
-                        slide_height=page.height,
-                    )
-                    if v_xml:
-                        shapes_xml.append(v_xml)
 
             if page.footer:
                 for p in page.footer.content:
@@ -192,8 +256,24 @@ class OdpEmitter(BaseEmitter):
                             auto_styles=auto_styles,
                             p_style_map=p_style_map,
                             t_style_map=t_style_map,
+                            used_fonts=font_set,
+                            page_num=page_num,
+                            shape_idx=_next_shape_id(),
                         )
                     )
+
+            # Layer 4: Foreground pen strokes, underlines, and translucent highlighters
+            for vec in fg_vectors:
+                v_xml = self._render_vector_shape(
+                    vec=vec,
+                    auto_styles=auto_styles,
+                    shape_id=shape_counter[0],
+                    slide_width=page.width,
+                    slide_height=page.height,
+                )
+                if v_xml:
+                    shapes_xml.append(v_xml)
+                    shape_counter[0] += 1
 
             master_name = (
                 page_master_names[page_idx]
@@ -206,6 +286,7 @@ class OdpEmitter(BaseEmitter):
                 + "\n      </draw:page>"
             )
 
+        font_decls_xml = _build_font_face_decls_xml(font_set)
         xml_lines = [
             '<?xml version="1.0" encoding="UTF-8"?>',
             '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"',
@@ -221,6 +302,7 @@ class OdpEmitter(BaseEmitter):
             '                         xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"',
             '                         xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"',
             '                         office:version="1.3">',
+            font_decls_xml,
             '  <office:automatic-styles>',
             "\n".join(auto_styles),
             '  </office:automatic-styles>',
@@ -239,17 +321,20 @@ class OdpEmitter(BaseEmitter):
         auto_styles: List[str],
         p_style_map: Dict[Tuple[str, str, str], str],
         t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
+        used_fonts: Optional[Set[str]] = None,
+        page_num: int = 1,
+        shape_idx: int = 1,
     ) -> str:
-        """Render a Paragraph into a positioned text box frame."""
+        """Render a Paragraph into a positioned text box frame in ODF centimeters."""
         bbox = p.bbox or BoundingBox(72, 72, 400, 100)
-        x_pt = f"{bbox.x0:.1f}pt"
-        y_pt = f"{bbox.y0:.1f}pt"
-        w_pt = f"{bbox.width:.1f}pt"
-        h_pt = f"{bbox.height:.1f}pt"
+        x_cm = format_odf_cm(bbox.x0)
+        y_cm = format_odf_cm(bbox.y0)
+        w_cm = format_odf_cm(bbox.width, clamp_min=0.5)
+        h_cm = format_odf_cm(bbox.height, clamp_min=0.5)
 
         align_str = _ALIGN_MAP.get(p.alignment, "left")
-        sp_before = f"{p.space_before:.1f}pt"
-        sp_after = f"{p.space_after:.1f}pt"
+        sp_before = format_odf_cm(p.space_before, clamp_min=0.0)
+        sp_after = format_odf_cm(p.space_after, clamp_min=0.0)
 
         style_key = (align_str, sp_before, sp_after)
         if style_key not in p_style_map:
@@ -266,12 +351,12 @@ class OdpEmitter(BaseEmitter):
 
         runs_xml: List[str] = []
         for r in p.runs:
-            runs_xml.append(self._render_run(r, auto_styles, t_style_map))
+            runs_xml.append(self._render_run(r, auto_styles, t_style_map, used_fonts=used_fonts))
 
         content_str = "".join(runs_xml)
-        tb_id = f"TextBox_{id(p)}"
+        tb_id = f"TextBox_{page_num}_{shape_idx}"
 
-        return f"""        <draw:frame draw:name="{tb_id}" draw:style-name="gr1" svg:x="{x_pt}" svg:y="{y_pt}" svg:width="{w_pt}" svg:height="{h_pt}">
+        return f"""        <draw:frame draw:name="{tb_id}" draw:style-name="gr1" svg:x="{x_cm}" svg:y="{y_cm}" svg:width="{w_cm}" svg:height="{h_cm}">
           <draw:text-box>
             <text:p text:style-name="{p_style_name}">{content_str}</text:p>
           </draw:text-box>
@@ -282,9 +367,13 @@ class OdpEmitter(BaseEmitter):
         run: TextRun,
         auto_styles: List[str],
         t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
+        used_fonts: Optional[Set[str]] = None,
     ) -> str:
-        """Render a TextRun to <text:span>."""
+        """Render a TextRun to <text:span>, preserving inline line breaks."""
         font = run.font_name or "Helvetica"
+        if used_fonts is not None:
+            used_fonts.add(font)
+
         hex_c = _color_to_odf(run.color)
         t_key = (
             font,
@@ -300,8 +389,10 @@ class OdpEmitter(BaseEmitter):
             t_style_name = f"T{len(t_style_map) + 1}"
             t_style_map[t_key] = t_style_name
 
+            escaped_font = xml_escape(font)
             props = [
-                f'style:font-name="{xml_escape(font)}"',
+                f'style:font-name="{escaped_font}"',
+                f'fo:font-family="{escaped_font}"',
                 f'fo:font-size="{run.font_size:.1f}pt"',
                 f'fo:color="{hex_c}"',
             ]
@@ -323,6 +414,9 @@ class OdpEmitter(BaseEmitter):
             t_style_name = t_style_map[t_key]
 
         escaped_txt = xml_escape(run.text)
+        if "\n" in escaped_txt:
+            span_inner = "<text:line-break/>".join(escaped_txt.split("\n"))
+            return f'<text:span text:style-name="{t_style_name}">{span_inner}</text:span>'
         return f'<text:span text:style-name="{t_style_name}">{escaped_txt}</text:span>'
 
     def _render_image_shape(
@@ -331,12 +425,13 @@ class OdpEmitter(BaseEmitter):
         pkg: ODFPackage,
         image_counter: List[int],
     ) -> str:
-        """Embed raster image and render Presentation picture frame."""
+        """Embed raster or SVG image and render Presentation picture frame in ODF cm."""
         idx = image_counter[0]
         image_counter[0] += 1
 
         ext = img.file_extension
         fmt = img.format.lower()
+        img_bytes = img.image_bytes
         if fmt in ("jpeg", "jpg"):
             media_type = MEDIA_TYPE_IMAGE_JPEG
         elif fmt == "gif":
@@ -345,21 +440,27 @@ class OdpEmitter(BaseEmitter):
             media_type = MEDIA_TYPE_IMAGE_TIFF
         elif fmt == "svg":
             media_type = MEDIA_TYPE_IMAGE_SVG
+        elif fmt in ("jp2", "jpx"):
+            media_type = MEDIA_TYPE_IMAGE_PNG
+            ext = ".png"
+            if not img_bytes.startswith(b"\x89PNG"):
+                rgba_buf, _, w, h = jpx_to_rgba(img_bytes)
+                img_bytes = encode_rgba_png(w, h, rgba_buf)
         elif fmt == "webp":
             media_type = MEDIA_TYPE_IMAGE_WEBP
         else:
             media_type = MEDIA_TYPE_IMAGE_PNG
 
         part_name = f"Pictures/image{idx}{ext}"
-        pkg.add_part(part_name, img.image_bytes, media_type=media_type)
+        pkg.add_part(part_name, img_bytes, media_type=media_type)
 
         alt_text = xml_escape(img.alt_text or f"Picture_{idx}")
-        x_pt = f"{img.bbox.x0:.1f}pt"
-        y_pt = f"{img.bbox.y0:.1f}pt"
-        w_pt = f"{img.bbox.width:.1f}pt"
-        h_pt = f"{img.bbox.height:.1f}pt"
+        x_cm = format_odf_cm(img.bbox.x0)
+        y_cm = format_odf_cm(img.bbox.y0)
+        w_cm = format_odf_cm(img.bbox.width, clamp_min=0.0)
+        h_cm = format_odf_cm(img.bbox.height, clamp_min=0.0)
 
-        return f"""        <draw:frame draw:name="{alt_text}" draw:style-name="gr1" svg:x="{x_pt}" svg:y="{y_pt}" svg:width="{w_pt}" svg:height="{h_pt}">
+        return f"""        <draw:frame draw:name="{alt_text}" draw:style-name="gr1" svg:x="{x_cm}" svg:y="{y_cm}" svg:width="{w_cm}" svg:height="{h_cm}">
           <draw:image xlink:href="{part_name}" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>
         </draw:frame>"""
 
@@ -388,28 +489,32 @@ class OdpEmitter(BaseEmitter):
         t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
         col_style_map: Dict[float, str],
         cell_style_map: Dict[Tuple[Optional[str], str], str],
+        used_fonts: Optional[Set[str]] = None,
+        page_num: int = 1,
+        shape_idx: int = 1,
     ) -> str:
-        """Render a Table into a positioned frame containing a table."""
+        """Render a Table into a positioned frame with ODF centimeter coordinates."""
         bbox = table.bbox or BoundingBox(72, 100, 450, 200)
-        x_pt = f"{bbox.x0:.1f}pt"
-        y_pt = f"{bbox.y0:.1f}pt"
-        w_pt = f"{bbox.width:.1f}pt"
-        h_pt = f"{bbox.height:.1f}pt"
+        x_cm = format_odf_cm(bbox.x0)
+        y_cm = format_odf_cm(bbox.y0)
+        w_cm = format_odf_cm(bbox.width, clamp_min=0.5)
+        h_cm = format_odf_cm(bbox.height, clamp_min=0.5)
 
-        tbl_name = f"Table_{id(table)}"
+        tbl_name = f"Table_{page_num}_{shape_idx}"
         lines = [
-            f'        <draw:frame draw:name="{tbl_name}" draw:style-name="gr1" svg:x="{x_pt}" svg:y="{y_pt}" svg:width="{w_pt}" svg:height="{h_pt}">',
+            f'        <draw:frame draw:name="{tbl_name}" draw:style-name="gr1" svg:x="{x_cm}" svg:y="{y_cm}" svg:width="{w_cm}" svg:height="{h_cm}">',
             f'          <table:table table:name="{tbl_name}">',
         ]
 
         for w in table.col_widths:
-            w_rounded = round(w, 1)
+            w_rounded = round(w, 2)
             if w_rounded not in col_style_map:
                 col_sname = f"Col_{len(col_style_map) + 1}"
                 col_style_map[w_rounded] = col_sname
+                col_w_cm = format_odf_cm(w_rounded, clamp_min=0.5)
                 auto_styles.append(
                     f'  <style:style style:name="{col_sname}" style:family="table-column">\n'
-                    f'    <style:table-column-properties style:column-width="{w_rounded:.1f}pt"/>\n'
+                    f'    <style:table-column-properties style:column-width="{col_w_cm}"/>\n'
                     f'  </style:style>'
                 )
             else:
@@ -452,7 +557,10 @@ class OdpEmitter(BaseEmitter):
                 else:
                     for b in cell.content:
                         if isinstance(b, Paragraph):
-                            runs_str = "".join(self._render_run(r, auto_styles, t_style_map) for r in b.runs)
+                            runs_str = "".join(
+                                self._render_run(r, auto_styles, t_style_map, used_fonts=used_fonts)
+                                for r in b.runs
+                            )
                             lines.append(f'                <text:p>{runs_str}</text:p>')
 
                 lines.append('              </table:table-cell>')
@@ -468,13 +576,15 @@ class OdpEmitter(BaseEmitter):
         ])
         return "\n".join(lines)
 
-    def _build_styles_xml(self, layouts: List[OdpSlideLayoutSpec]) -> bytes:
-        """Generate styles.xml declaring per-layout slide dimensions and print orientations."""
+    def _build_styles_xml(
+        self,
+        layouts: List[OdpSlideLayoutSpec],
+        used_fonts: Optional[Set[str]] = None,
+    ) -> bytes:
+        """Generate styles.xml declaring font faces, dash styles, page layouts, and master pages."""
+        font_decls_xml = _build_font_face_decls_xml(used_fonts)
         page_layouts_xml = "\n".join(build_odp_page_layout_xml(spec) for spec in layouts)
-        master_pages_xml = "\n".join(
-            f'    <style:master-page style:name="{spec.master_name}" style:page-layout-name="{spec.layout_name}"/>'
-            for spec in layouts
-        )
+        master_pages_xml = "\n".join(build_odp_master_page_xml(spec) for spec in layouts)
 
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
@@ -485,11 +595,19 @@ class OdpEmitter(BaseEmitter):
                         xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
                         xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
                         office:version="1.3">
+{font_decls_xml}
   <office:styles>
+    <draw:stroke-dash draw:name="Dash1" draw:style="rect" draw:dots1="1" draw:dots1-length="0.140cm" draw:distance="0.070cm"/>
+    <style:default-style style:family="graphic">
+      <style:graphic-properties draw:stroke="none" draw:fill="none"/>
+    </style:default-style>
     <style:style style:name="Standard" style:family="paragraph"/>
   </office:styles>
   <office:automatic-styles>
 {page_layouts_xml}
+    <style:style style:name="dp1" style:family="drawing-page">
+      <style:drawing-page-properties draw:fill="solid" draw:fill-color="#ffffff" presentation:background-visible="true" presentation:background-objects-visible="true"/>
+    </style:style>
   </office:automatic-styles>
   <office:master-styles>
 {master_pages_xml}

@@ -29,6 +29,14 @@ class ConversionMode(str, Enum):
 # Unit and Coordinate Conversion Helpers
 # ==============================================================================
 
+PT_TO_CM: float = 2.54 / 72.0
+
+
+def pt_to_cm(pt: float) -> float:
+    """Convert typographic points (1/72 inch) to centimeters (1 inch = 2.54 cm)."""
+    return pt * PT_TO_CM
+
+
 def pt_to_dxa(pt: float) -> int:
     """Convert typographic points (1/72 inch) to WordprocessingML twips/dxa (1/1440 inch)."""
     return int(round(pt * 20.0))
@@ -114,6 +122,8 @@ class BaseEmitter(ABC):
 __all__ = [
     "ConversionMode",
     "BaseEmitter",
+    "PT_TO_CM",
+    "pt_to_cm",
     "pt_to_dxa",
     "pt_to_half_pt",
     "pt_to_emu",
