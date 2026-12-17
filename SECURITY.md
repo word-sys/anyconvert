@@ -7,7 +7,7 @@ Security updates are applied to the latest active minor/patch release track and 
 | Version | Supported |
 | ------- | --------- |
 | 0.1.x (latest) | Yes |
-| < 0.1.9 | No |
+| < 0.1.14 | No |
 
 ## Security Scope
 
