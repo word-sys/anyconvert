@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+from typing import Any
 
 import pytest
 
@@ -704,7 +705,7 @@ def test_json_ast_schema_validation_errors() -> None:
         serialize_document_ir(nan_doc)
 
     # Empty pages rejected when validate=True, accepted structurally when validate=False
-    empty_dict = dict(base_valid, pages=[])
+    empty_dict: dict[str, Any] = dict(base_valid, pages=[])
     with pytest.raises(IRValidationError):
         document_ir_from_dict(empty_dict, validate=True)
     empty_ir = document_ir_from_dict(empty_dict, validate=False)
