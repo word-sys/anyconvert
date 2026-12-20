@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.16] - 2026-12-20
+
+### Added
+- **Dynamic Slide Dimensions & Vertical / Portrait Support (PPTX & ODP)**: Added `anyconvert.emitters.pptx.slides` (`SlideDimensions`, `SlideTransform`, `compute_slide_dimensions`, `compute_slide_transform`) and ODP layout specs (`OdpSlideLayoutSpec`, `build_odp_slide_layouts`, `build_odp_page_layout_xml`, `build_odp_master_page_xml`) preserving portrait, landscape (4:3, 16:9, 16:10), square, and custom aspect ratios with PowerPoint `[1 in, 56 in]` EMU bounds clamping and per-dimension ODP master pages.
+- **ODF Centimeter Coordinate Primitives & Presentation Overhaul Test Suite**: Added `PT_TO_CM`, `pt_to_cm` (`anyconvert.emitters.base`), `format_odf_cm`, and `svg_path_to_odf_viewbox` (`anyconvert.emitters.odp.content`), plus comprehensive regression suite `tests/test_presentation_overhaul.py` covering vertical/horizontal/custom/mixed slides, vector geometry, multi-image embedding (PNG, JPEG, GIF, TIFF, SVG, WebP, JP2), headers/footers, spanned tables, and end-to-end PDF-to-PPTX/ODP conversion.
+
+### Fixed
+- **PPTX Master Slide & Blank Layout Synthesis**: Generated clean placeholder-free `slideMaster1.xml`, blank `slideLayout1.xml` (`type="blank" preserve="1" showMasterSp="0"`), `<p:defaultTextStyle>`, `presProps.xml`, `viewProps.xml`, and `tableStyles.xml`, fixed DrawingML paragraph alignment values (`l`/`r` instead of `left`/`right`), zeroed text box insets, and added `OPCPackage.validate_relationships()`.
+- **PPTX Vector Artwork, Pen Annotations & 4-Layer Z-Order**: Upgraded `anyconvert.emitters.pptx.shapes` with full SVG path parsing (`M`/`m`, `L`/`l`, `H`/`h`, `V`/`v`, `C`/`c`, `Q`/`q`, `Z`/`z`, compact syntax, implicit polylines), `<a:quadBezTo>`, strict ISO/IEC 29500-1 `CT_LineProperties` child order, arrow endings, and 4-layer z-order rendering (background vectors, images, text/tables, foreground pen strokes/underlines/highlighters).
+- **ODP Multi-Page Coordinate Alignment & LibreOffice Impress Compatibility**: Standardized all ODP slide layouts, frames, paragraph margins, images, tables, column widths, and vector strokes to ODF centimeters (`cm`), normalized `<draw:path>` to integer `svg:viewBox` coordinates, added `<office:font-face-decls>` in both `content.xml` and `styles.xml`, explicit `#ffffff` `dp1` background and `Dash1` stroke-dash definitions, deterministic shape names, `<text:line-break/>` handling, JP2/JPX PNG transcoding, and 4-layer z-order rendering.
+- **Strict Type Annotation (`mypy --strict`)**: Added explicit type annotation for `empty_dict` in `tests/test_ir_builder_validator.py`.
+
+---
+
 ## [0.1.15] - 2026-11-24
 
 ### Changed

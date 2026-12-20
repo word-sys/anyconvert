@@ -38,7 +38,7 @@ from anyconvert.exceptions import (
 from anyconvert.ir.model import DocumentIR, DocumentPage
 from anyconvert.pdf.document import PDFDocument
 
-__version__ = "0.1.15"
+__version__ = "0.1.16"
 __author__ = "Barın Güzeldemirci (word-sys)"
 __license__ = "Apache-2.0"
 

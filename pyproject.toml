@@ -4,7 +4,7 @@ build-backend = "flit_core.buildapi"
 
 [project]
 name = "anyconvert"
-version = "0.1.15"
+version = "0.1.16"
 description = "Native PDF-to-Office, Web, Markdown, EPUB, RTF, Academic, and Structured Data (JSON/CSV/XLSX) conversion engine"
 readme = "README.md"
 requires-python = ">=3.10"
