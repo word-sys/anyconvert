@@ -17,10 +17,16 @@ from anyconvert.converters.dispatcher import (
     ConversionOptions,
     ConverterRegistry,
     ConverterRoute,
+    SourceInput,
     get_default_registry,
 )
 from anyconvert.converters.docx_to_ir import docx_to_document_ir
 from anyconvert.converters.html_to_ir import html_to_document_ir
+from anyconvert.converters.image_to_ir import (
+    image_to_document_ir,
+    images_to_document_ir,
+    images_to_pdf,
+)
 from anyconvert.converters.md_to_ir import markdown_to_document_ir
 from anyconvert.emitters.base import BaseEmitter, ConversionMode
 from anyconvert.emitters.csv import CsvEmitter
@@ -68,6 +74,7 @@ SUPPORTED_FORMATS: Set[str] = {
     "json",
     "csv",
     "xlsx",
+    "pdf",
 }
 
 
@@ -331,7 +338,7 @@ def pdf_to_document_ir(
 
 
 def convert(
-    input_path: Union[str, pathlib.Path, bytes, bytearray, memoryview, ByteReader, DocumentIR],
+    input_path: SourceInput,
     output_format: str = "docx",
     output_path: Optional[Union[str, pathlib.Path]] = None,
     mode: Union[ConversionMode, str] = ConversionMode.FLOW,
@@ -453,5 +460,8 @@ __all__ = [
     "pdf_to_document_ir",
     "docx_to_document_ir",
     "html_to_document_ir",
+    "images_to_document_ir",
+    "image_to_document_ir",
+    "images_to_pdf",
     "markdown_to_document_ir",
 ]

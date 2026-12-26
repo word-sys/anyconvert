@@ -28,7 +28,12 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "input",
         nargs="?",
-        help="Path to the input document file to convert.",
+        help="Path to the input document file (or folder of images) to convert.",
+    )
+    parser.add_argument(
+        "extra_inputs",
+        nargs="*",
+        help="Additional input image files when combining multiple images into one document.",
     )
     parser.add_argument(
         "--from",
@@ -40,7 +45,7 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-f",
         "--format",
-        choices=["docx", "pptx", "odt", "odp", "txt", "svg", "html", "md", "epub", "rtf", "typst", "latex", "json", "csv", "xlsx"],
+        choices=["docx", "pptx", "odt", "odp", "txt", "svg", "html", "md", "epub", "rtf", "typst", "latex", "json", "csv", "xlsx", "pdf"],
         default="docx",
         help="Target document format.",
     )
@@ -124,18 +129,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Recover cleanly if user writes `--extract-images input.pdf` without flag argument
     if not args.input and isinstance(args.extract_images, str) and args.extract_images:
         candidate = pathlib.Path(args.extract_images)
-        if candidate.is_file():
+        if candidate.is_file() or candidate.is_dir():
             args.input = args.extract_images
             args.extract_images = ""
 
-    if not args.input:
+    raw_inputs = ([args.input] if args.input else []) + list(args.extra_inputs or [])
+    if not raw_inputs:
         parser.print_help(sys.stderr)
         return 1
 
-    input_path = pathlib.Path(args.input)
-    if not input_path.exists():
-        sys.stderr.write(f"Error: Input file '{args.input}' not found.\n")
-        return 1
+    input_paths: list[pathlib.Path] = []
+    for raw_item in raw_inputs:
+        p = pathlib.Path(raw_item)
+        if not p.exists():
+            sys.stderr.write(f"Error: Input file '{raw_item}' not found.\n")
+            return 1
+        input_paths.append(p)
+
+    first_path = input_paths[0]
+    convert_input: Union[pathlib.Path, list[pathlib.Path]] = (
+        first_path if len(input_paths) == 1 else input_paths
+    )
 
     # Determine output path
     ext_map = {"typst": "typ", "latex": "tex"}
@@ -144,15 +158,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_path = pathlib.Path(args.output)
     else:
         out_ext = ext_map.get(fmt_lower, fmt_lower)
-        output_path = input_path.with_suffix(f".{out_ext}")
+        if len(input_paths) == 1 and first_path.is_dir():
+            output_path = first_path.parent / f"{first_path.name}.{out_ext}"
+        else:
+            output_path = first_path.with_suffix(f".{out_ext}")
 
     extract_images_arg: Optional[Union[bool, str]] = None
     if args.extract_images is not None:
         extract_images_arg = True if args.extract_images == "" else args.extract_images
 
     if args.verbose:
+        in_desc = ", ".join(str(p) for p in input_paths)
         sys.stderr.write(
-            f"[anyconvert] Input: {input_path}, Output: {output_path}, "
+            f"[anyconvert] Input: {in_desc}, Output: {output_path}, "
             f"Format: {args.format}, Mode: {args.mode}"
             + (f", ExtractImages: {args.extract_images or 'images'}" if extract_images_arg else "")
             + (f", TableIndex: {args.table_index}" if args.table_index is not None else "")
@@ -165,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from anyconvert.exceptions import AnyConvertError
 
         res_bytes = convert(
-            input_path=input_path,
+            input_path=convert_input,
             output_format=args.format,
             output_path=output_path,
             mode=args.mode,

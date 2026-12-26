@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import io
 import pathlib
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import zipfile
 
 from anyconvert.common.reader import ByteReader
@@ -18,7 +18,11 @@ from anyconvert.emitters.base import BaseEmitter, ConversionMode
 from anyconvert.exceptions import SerializationError, UnsupportedFormatError
 from anyconvert.ir.model import BlockNode, DocumentIR, DocumentPage, Table
 
-SourceInput = Union[str, pathlib.Path, bytes, bytearray, memoryview, ByteReader, DocumentIR]
+SingleSourceInput = Union[str, pathlib.Path, bytes, bytearray, memoryview, ByteReader, DocumentIR]
+SourceInput = Union[
+    SingleSourceInput,
+    Sequence[Union[str, pathlib.Path, bytes, bytearray, memoryview, ByteReader]],
+]
 
 
 @dataclass(slots=True)
@@ -163,8 +167,18 @@ def detect_source_format(
     if isinstance(source, DocumentIR):
         return "ir"
 
+    if isinstance(source, (list, tuple)):
+        if not source:
+            raise ValueError("Empty source sequence")
+        return "images"
+
     if isinstance(source, (str, pathlib.Path)):
         path = pathlib.Path(source)
+        try:
+            if path.is_dir():
+                return "images"
+        except OSError:
+            pass
         if path.suffix:
             return normalize_format(path.suffix)
         try:
@@ -491,10 +505,22 @@ class ConverterRegistry:
 # ==============================================================================
 
 
+def _narrow_single_source(source: SourceInput) -> SingleSourceInput:
+    if isinstance(source, (list, tuple)):
+        raise TypeError("Multiple input files are only supported for image conversions")
+    if isinstance(source, (str, pathlib.Path, bytes, bytearray, memoryview, ByteReader, DocumentIR)):
+        return source
+    raise TypeError(f"Unsupported source type: {type(source).__name__}")
+
+
 def _read_pdf_to_ir(source: SourceInput, options: ConversionOptions) -> DocumentIR:
     from anyconvert.api import pdf_to_document_ir
 
-    return pdf_to_document_ir(source, password=options.password, mode=options.mode)
+    return pdf_to_document_ir(
+        _narrow_single_source(source),
+        password=options.password,
+        mode=options.mode,
+    )
 
 
 def _read_json_to_ir(source: SourceInput, _options: ConversionOptions) -> DocumentIR:
@@ -513,13 +539,14 @@ def _read_ir_passthrough(source: SourceInput, _options: ConversionOptions) -> Do
 def _read_markdown_to_ir(source: SourceInput, options: ConversionOptions) -> DocumentIR:
     from anyconvert.converters.md_to_ir import markdown_to_document_ir
 
-    if isinstance(source, DocumentIR):
-        return source
+    single = _narrow_single_source(source)
+    if isinstance(single, DocumentIR):
+        return single
     split_hr = bool(options.extra.get("split_pages_on_hr", False))
     base_dir_opt = options.extra.get("base_dir")
     eff_base_dir = pathlib.Path(base_dir_opt) if isinstance(base_dir_opt, (str, pathlib.Path)) else None
     return markdown_to_document_ir(
-        source,
+        single,
         base_dir=eff_base_dir,
         split_pages_on_hr=split_hr,
     )
@@ -528,21 +555,51 @@ def _read_markdown_to_ir(source: SourceInput, options: ConversionOptions) -> Doc
 def _read_docx_to_ir(source: SourceInput, _options: ConversionOptions) -> DocumentIR:
     from anyconvert.converters.docx_to_ir import docx_to_document_ir
 
-    return docx_to_document_ir(source)
+    return docx_to_document_ir(_narrow_single_source(source))
 
 
 def _read_html_to_ir(source: SourceInput, options: ConversionOptions) -> DocumentIR:
     from anyconvert.converters.html_to_ir import html_to_document_ir
 
-    if isinstance(source, DocumentIR):
-        return source
+    single = _narrow_single_source(source)
+    if isinstance(single, DocumentIR):
+        return single
     base_dir_opt = options.extra.get("base_dir")
     eff_base_dir = (
         pathlib.Path(base_dir_opt)
         if isinstance(base_dir_opt, (str, pathlib.Path))
         else None
     )
-    return html_to_document_ir(source, base_dir=eff_base_dir)
+    return html_to_document_ir(single, base_dir=eff_base_dir)
+
+
+def _read_images_to_ir(source: SourceInput, options: ConversionOptions) -> DocumentIR:
+    from anyconvert.converters.image_to_ir import images_to_document_ir
+
+    extra = options.extra
+    page_w = float(extra["page_width"]) if "page_width" in extra else None
+    page_h = float(extra["page_height"]) if "page_height" in extra else None
+    margin = float(extra["margin"]) if "margin" in extra else None
+    dpi = float(extra.get("dpi", 96.0))
+    recursive = bool(extra.get("recursive", False))
+    title_opt = extra.get("title")
+    title = str(title_opt) if title_opt is not None else None
+    return images_to_document_ir(
+        source,
+        page_width=page_w,
+        page_height=page_h,
+        margin=margin,
+        dpi=dpi,
+        recursive=recursive,
+        title=title,
+    )
+
+
+def _convert_images_to_pdf(source: SourceInput, options: ConversionOptions) -> bytes:
+    from anyconvert.converters.image_to_ir import document_ir_images_to_pdf
+
+    doc_ir = _read_images_to_ir(source, options)
+    return document_ir_images_to_pdf(doc_ir)
 
 
 def build_default_registry() -> ConverterRegistry:
@@ -572,6 +629,20 @@ def build_default_registry() -> ConverterRegistry:
     registry.register_reader("md", _read_markdown_to_ir, description="CommonMark / GFM parser")
     registry.register_reader("json", _read_json_to_ir, description="DocumentIR JSON AST v1.0")
     registry.register_reader("ir", _read_ir_passthrough, description="In-memory DocumentIR")
+
+    # Standalone image and multi-image/folder readers + direct Image -> PDF 1.4 routes
+    for img_fmt in ("png", "jpeg", "webp", "bmp", "gif", "tiff", "images"):
+        registry.register_reader(
+            img_fmt,
+            _read_images_to_ir,
+            description=f"Standalone {img_fmt.upper()} image reader",
+        )
+        registry.register_direct(
+            img_fmt,
+            "pdf",
+            _convert_images_to_pdf,
+            description=f"Direct {img_fmt.upper()} -> PDF 1.4",
+        )
 
     # Built-in target emitters (15 formats)
     registry.register_emitter("docx", lambda _o: DocxEmitter(), description="WordprocessingML")
