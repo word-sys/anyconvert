@@ -31,6 +31,15 @@ PDF_DELIMITERS: Set[int] = {
     0x25,  # %
 }
 
+# Precomputed 256-byte lookup tables for O(1) zero-allocation scanning
+PDF_WS_TABLE: bytes = bytes(1 if b in PDF_WHITESPACE else 0 for b in range(256))
+PDF_DELIM_TABLE: bytes = bytes(1 if b in PDF_DELIMITERS else 0 for b in range(256))
+PDF_STOP_TABLE: bytes = bytes(
+    1 if (b in PDF_WHITESPACE or b in PDF_DELIMITERS) else 0 for b in range(256)
+)
+
+_FIND_CHUNK_SIZE = 65536
+
 
 class ByteReader:
     """Zero-copy memoryview-backed binary byte reader.
@@ -39,7 +48,7 @@ class ByteReader:
     and endian-aware numeric unpacking over arbitrary byte sequences.
     """
 
-    __slots__ = ("_view", "_pos", "_length")
+    __slots__ = ("_view", "_pos", "_length", "_raw_buf", "_base_offset")
 
     def __init__(self, data: Union[bytes, bytearray, memoryview, ByteReader]) -> None:
         """Initialize ByteReader with byte data or another ByteReader.
@@ -47,19 +56,47 @@ class ByteReader:
         Args:
             data: Raw bytes, bytearray, memoryview, or existing ByteReader.
         """
+        self._raw_buf: Optional[Union[bytes, bytearray]]
+        self._base_offset: int
         if isinstance(data, ByteReader):
             self._view: memoryview = data._view
             self._pos: int = data._pos
+            self._raw_buf = data._raw_buf
+            self._base_offset = data._base_offset
         elif isinstance(data, memoryview):
-            self._view = data
+            mv = data.toreadonly()
+            self._view = mv
             self._pos = 0
+            if (
+                mv.c_contiguous
+                and mv.ndim == 1
+                and mv.itemsize == 1
+                and isinstance(mv.obj, (bytes, bytearray))
+                and len(mv) == len(mv.obj)
+            ):
+                self._raw_buf = mv.obj
+                self._base_offset = 0
+            else:
+                self._raw_buf = None
+                self._base_offset = 0
         elif isinstance(data, (bytes, bytearray)):
-            self._view = memoryview(data)
+            self._view = memoryview(data).toreadonly()
             self._pos = 0
+            self._raw_buf = data
+            self._base_offset = 0
         else:
             raise TypeError(f"Expected bytes, bytearray, or memoryview, got {type(data).__name__}")
 
         self._length: int = len(self._view)
+
+    @property
+    def view(self) -> memoryview:
+        """Read-only memoryview backing this reader."""
+        return self._view
+
+    def byte_at(self, offset: int) -> int:
+        """Return byte value at absolute offset without advancing cursor."""
+        return int(self._view[offset])
 
     @property
     def pos(self) -> int:
@@ -212,14 +249,31 @@ class ByteReader:
     def sub_reader(self, start: int, end: int) -> ByteReader:
         """Create a new ByteReader operating over the slice [start, end].
 
-        Args:
-            start: Starting byte offset.
-            end: Ending byte offset.
-
-        Returns:
-            ByteReader: Child reader over sliced view.
+        Preserves underlying raw buffer metadata for zero-copy find()/rfind().
         """
-        return ByteReader(self.slice(start, end))
+        clamped_start = max(0, min(start, self._length))
+        clamped_end = max(clamped_start, min(end, self._length))
+        child = ByteReader(self._view[clamped_start:clamped_end])
+        if self._raw_buf is not None:
+            child._raw_buf = self._raw_buf
+            child._base_offset = self._base_offset + clamped_start
+        return child
+
+    def match_at(self, offset: int, pattern: bytes) -> bool:
+        """Check if bytes at absolute offset match pattern with zero allocations."""
+        pat_len = len(pattern)
+        if offset < 0 or offset + pat_len > self._length:
+            return False
+        if pat_len == 0:
+            return True
+        if pat_len == 1:
+            return bool(self._view[offset] == pattern[0])
+        if pat_len == 2:
+            return bool(
+                self._view[offset] == pattern[0]
+                and self._view[offset + 1] == pattern[1]
+            )
+        return bool(self._view[offset : offset + pat_len] == pattern)
 
     def match(self, pattern: bytes, consume: bool = False) -> bool:
         """Check if bytes at current position match pattern.
@@ -231,13 +285,9 @@ class ByteReader:
         Returns:
             bool: True if matched.
         """
-        pat_len = len(pattern)
-        if self.remaining < pat_len:
-            return False
-
-        if bytes(self._view[self._pos : self._pos + pat_len]) == pattern:
+        if self.match_at(self._pos, pattern):
             if consume:
-                self._pos += pat_len
+                self._pos += len(pattern)
             return True
         return False
 
@@ -251,8 +301,9 @@ class ByteReader:
         view = self._view
         length = self._length
         pos = self._pos
+        ws_tbl = PDF_WS_TABLE
 
-        while pos < length and view[pos] in PDF_WHITESPACE:
+        while pos < length and ws_tbl[view[pos]]:
             pos += 1
 
         self._pos = pos
@@ -272,7 +323,10 @@ class ByteReader:
         pos = self._pos + 1
 
         # Scan until CR (0x0D) or LF (0x0A) or EOF
-        while pos < length and view[pos] not in (0x0A, 0x0D):
+        while pos < length:
+            ch = view[pos]
+            if ch == 0x0A or ch == 0x0D:
+                break
             pos += 1
 
         self._pos = pos
@@ -285,31 +339,45 @@ class ByteReader:
             int: Total count of bytes skipped.
         """
         start = self._pos
-        while self._pos < self._length:
-            skipped_ws = self.skip_whitespace()
-            skipped_comment = self.skip_comment()
-            if skipped_ws == 0 and not skipped_comment:
+        view = self._view
+        length = self._length
+        pos = self._pos
+        ws_tbl = PDF_WS_TABLE
+
+        while pos < length:
+            b = view[pos]
+            if ws_tbl[b]:
+                pos += 1
+            elif b == 0x25:  # '%'
+                pos += 1
+                while pos < length:
+                    ch = view[pos]
+                    if ch == 0x0A or ch == 0x0D:
+                        break
+                    pos += 1
+            else:
                 break
-        return self._pos - start
 
-    def read_line(self) -> bytes:
-        """Read bytes until next newline (CR, LF, or CRLF), returning line bytes without newline.
+        self._pos = pos
+        return pos - start
 
-        Returns:
-            bytes: Line content.
-        """
+    def read_line_view(self) -> memoryview:
+        """Read until next newline (CR, LF, or CRLF), returning a zero-copy memoryview."""
         if self.is_eof:
-            return b""
+            return self._view[self._length : self._length]
 
         start = self._pos
         view = self._view
         length = self._length
         pos = self._pos
 
-        while pos < length and view[pos] not in (0x0A, 0x0D):
+        while pos < length:
+            ch = view[pos]
+            if ch == 0x0A or ch == 0x0D:
+                break
             pos += 1
 
-        line = bytes(view[start:pos])
+        line_view = view[start:pos]
 
         # Consume newline characters
         if pos < length and view[pos] == 0x0D:  # CR
@@ -320,7 +388,17 @@ class ByteReader:
             pos += 1
 
         self._pos = pos
-        return line
+        return line_view
+
+    def read_line(self) -> bytes:
+        """Read bytes until next newline (CR, LF, or CRLF), returning line bytes without newline.
+
+        Returns:
+            bytes: Line content.
+        """
+        if self.is_eof:
+            return b""
+        return bytes(self.read_line_view())
 
     def read_until(self, delimiter: bytes, include_delimiter: bool = False) -> memoryview:
         """Read bytes until delimiter sequence is encountered.
@@ -348,7 +426,7 @@ class ByteReader:
             return self._view[start:idx]
 
     def find(self, pattern: bytes, start: Optional[int] = None, end: Optional[int] = None) -> int:
-        """Search forward for pattern within byte buffer.
+        """Search forward for pattern within byte buffer without copying the buffer.
 
         Args:
             pattern: Byte sequence to find.
@@ -360,19 +438,33 @@ class ByteReader:
         """
         s = self._pos if start is None else max(0, start)
         e = self._length if end is None else min(self._length, end)
+        pat_len = len(pattern)
 
-        if s >= e or len(pattern) > (e - s):
+        if s >= e or pat_len > (e - s):
             return -1
 
-        # Use bytes.find via memoryview cast/slicing
-        raw_slice = self._view[s:e]
-        rel_idx = bytes(raw_slice).find(pattern)
-        if rel_idx == -1:
-            return -1
-        return s + rel_idx
+        if self._raw_buf is not None:
+            base = self._base_offset
+            abs_idx = self._raw_buf.find(pattern, base + s, base + e)
+            return -1 if abs_idx == -1 else abs_idx - base
+
+        # Bounded O(1)-memory chunked scan for sliced external memoryviews
+        overlap = max(0, pat_len - 1)
+        pos = s
+        chunk_step = max(_FIND_CHUNK_SIZE, pat_len * 2)
+        while pos < e:
+            chunk_end = min(e, pos + chunk_step)
+            chunk = bytes(self._view[pos:chunk_end])
+            rel_idx = chunk.find(pattern)
+            if rel_idx != -1:
+                return pos + rel_idx
+            if chunk_end >= e:
+                break
+            pos = chunk_end - overlap
+        return -1
 
     def rfind(self, pattern: bytes, start: Optional[int] = None, end: Optional[int] = None) -> int:
-        """Search backward for pattern within byte buffer.
+        """Search backward for pattern within byte buffer without copying the buffer.
 
         Crucial for scanning backwards from EOF to locate `startxref`.
 
@@ -386,15 +478,30 @@ class ByteReader:
         """
         s = 0 if start is None else max(0, start)
         e = self._length if end is None else min(self._length, end)
+        pat_len = len(pattern)
 
-        if s >= e or len(pattern) > (e - s):
+        if s >= e or pat_len > (e - s):
             return -1
 
-        raw_slice = self._view[s:e]
-        rel_idx = bytes(raw_slice).rfind(pattern)
-        if rel_idx == -1:
-            return -1
-        return s + rel_idx
+        if self._raw_buf is not None:
+            base = self._base_offset
+            abs_idx = self._raw_buf.rfind(pattern, base + s, base + e)
+            return -1 if abs_idx == -1 else abs_idx - base
+
+        # Bounded O(1)-memory reverse chunked scan for sliced external memoryviews
+        overlap = max(0, pat_len - 1)
+        chunk_end = e
+        chunk_step = max(_FIND_CHUNK_SIZE, pat_len * 2)
+        while chunk_end > s:
+            chunk_start = max(s, chunk_end - chunk_step)
+            chunk = bytes(self._view[chunk_start:chunk_end])
+            rel_idx = chunk.rfind(pattern)
+            if rel_idx != -1:
+                return chunk_start + rel_idx
+            if chunk_start <= s:
+                break
+            chunk_end = min(e, chunk_start + overlap)
+        return -1
 
     # =========================================================================
     # Numeric Unpacking (Endian-Aware via struct.unpack_from)

@@ -57,7 +57,7 @@ class PDFName:
 class PDFString:
     """Represents a PDF literal string (...)."""
 
-    value: bytes
+    value: Union[bytes, memoryview]
 
     def as_bytes(self) -> bytes:
         """Return the raw byte content of the string."""
@@ -400,53 +400,7 @@ class PDFParser:
         stream_tok = self._lexer.next_token()
         assert stream_tok.value == "stream"
 
-        reader = self._lexer.reader
-
-        # PDF 32000-1 §7.3.8.1: keyword 'stream' shall be followed by either CRLF or LF
-        b = reader.peek_byte()
-        if b == 0x0D:  # CR
-            reader.read_byte()
-            if reader.peek_byte() == 0x0A:  # CRLF
-                reader.read_byte()
-        elif b == 0x0A:  # LF
-            reader.read_byte()
-
-        start_stream_pos = reader.pos
-
-        # Check if Length is directly specified as integer
         length_val = stream_dict.get("Length")
-        stream_bytes: memoryview
-
-        if isinstance(length_val, int) and length_val >= 0:
-            if reader.remaining >= length_val:
-                candidate = reader.slice(start_stream_pos, start_stream_pos + length_val)
-                # Verify endstream follows
-                test_reader = ByteReader(reader.slice(start_stream_pos + length_val, reader.length))
-                test_reader.skip_whitespace()
-                if test_reader.match(b"endstream"):
-                    stream_bytes = candidate
-                    reader.seek(start_stream_pos + length_val)
-                    reader.skip_whitespace()
-                    if reader.match(b"endstream", consume=True):
-                        return PDFStream(dict=stream_dict, data=stream_bytes)
-
-        # Fallback: scan forward for 'endstream'
-        end_idx = reader.find(b"endstream", start=start_stream_pos)
-        if end_idx == -1:
-            raise PDFSyntaxError(
-                f"Missing 'endstream' keyword for stream starting at offset {start_stream_pos}",
-                offset=start_stream_pos,
-            )
-
-        # Trim trailing CR/LF immediately preceding 'endstream'
-        stream_end = end_idx
-        if stream_end > start_stream_pos and bytes(reader.slice(stream_end - 1, stream_end)) == b"\n":
-            stream_end -= 1
-            if stream_end > start_stream_pos and bytes(reader.slice(stream_end - 1, stream_end)) == b"\r":
-                stream_end -= 1
-        elif stream_end > start_stream_pos and bytes(reader.slice(stream_end - 1, stream_end)) == b"\r":
-            stream_end -= 1
-
-        stream_bytes = reader.slice(start_stream_pos, stream_end)
-        reader.seek(end_idx + len(b"endstream"))
+        hint = length_val if isinstance(length_val, int) else None
+        stream_bytes = self._lexer.scan_stream_bounds(length_hint=hint)
         return PDFStream(dict=stream_dict, data=stream_bytes)

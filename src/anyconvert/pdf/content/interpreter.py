@@ -576,8 +576,8 @@ class ContentInterpreter:
 
     def _show_text(self, text_arg: Any) -> None:
         """Process text string and emit TextElements for each glyph."""
-        raw_bytes: bytes
-        if isinstance(text_arg, bytes):
+        raw_bytes: Union[bytes, memoryview]
+        if isinstance(text_arg, (bytes, memoryview)):
             raw_bytes = text_arg
         elif isinstance(text_arg, str):
             raw_bytes = text_arg.encode("latin-1")
@@ -665,7 +665,7 @@ class ContentInterpreter:
         h_scale = self._text_state.horizontal_scaling / 100.0
 
         for item in items:
-            if isinstance(item, (bytes, str)):
+            if isinstance(item, (bytes, memoryview, str)):
                 self._show_text(item)
             elif isinstance(item, (int, float)):
                 kern = float(item)

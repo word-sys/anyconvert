@@ -96,9 +96,11 @@ class SecurityHandler:
         if doc_ids and len(doc_ids) > 0:
             raw_id = doc_ids[0]
             if isinstance(raw_id, (PDFString, PDFHexString)):
-                first_id = raw_id.value
+                first_id = raw_id.as_bytes()
             elif isinstance(raw_id, bytes):
                 first_id = raw_id
+            elif isinstance(raw_id, memoryview):
+                first_id = bytes(raw_id)
             elif isinstance(raw_id, str):
                 first_id = raw_id.encode("latin-1")
         self._doc_id: bytes = first_id
@@ -113,12 +115,12 @@ class SecurityHandler:
         # /O and /U strings
         o_val = encrypt_dict.get("O", b"")
         self._o: bytes = (
-            o_val.value if isinstance(o_val, (PDFString, PDFHexString)) else bytes(o_val)
+            o_val.as_bytes() if isinstance(o_val, (PDFString, PDFHexString)) else bytes(o_val)
         )
 
         u_val = encrypt_dict.get("U", b"")
         self._u: bytes = (
-            u_val.value if isinstance(u_val, (PDFString, PDFHexString)) else bytes(u_val)
+            u_val.as_bytes() if isinstance(u_val, (PDFString, PDFHexString)) else bytes(u_val)
         )
 
         # /P permissions
@@ -302,9 +304,11 @@ class SecurityHandler:
                 # Recover document encryption key from /UE
                 ue_val = self._encrypt_dict.get("UE")
                 if isinstance(ue_val, (PDFString, PDFHexString)):
-                    ue_bytes = ue_val.value
+                    ue_bytes = ue_val.as_bytes()
                 elif isinstance(ue_val, bytes):
                     ue_bytes = ue_val
+                elif isinstance(ue_val, memoryview):
+                    ue_bytes = bytes(ue_val)
                 else:
                     return False
 
@@ -323,9 +327,11 @@ class SecurityHandler:
             if h == self._o[:32]:
                 oe_val = self._encrypt_dict.get("OE")
                 if isinstance(oe_val, (PDFString, PDFHexString)):
-                    oe_bytes = oe_val.value
+                    oe_bytes = oe_val.as_bytes()
                 elif isinstance(oe_val, bytes):
                     oe_bytes = oe_val
+                elif isinstance(oe_val, memoryview):
+                    oe_bytes = bytes(oe_val)
                 else:
                     return False
 
@@ -393,5 +399,5 @@ class SecurityHandler:
 
     def decrypt_string(self, s: PDFString, obj_id: int, gen: int) -> PDFString:
         """Decrypt a PDFString literal or hex string."""
-        decrypted = self.decrypt_data(s.value, obj_id, gen, is_stream=False)
+        decrypted = self.decrypt_data(s.as_bytes(), obj_id, gen, is_stream=False)
         return PDFString(value=decrypted)

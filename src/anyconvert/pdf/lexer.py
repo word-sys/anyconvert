@@ -1,21 +1,29 @@
-"""PDF lexical analyzer and tokenizer.
+"""Zero-copy PDF lexical analyzer and tokenizer backed by read-only memoryviews.
 
 Tokenizes raw PDF byte streams into typed tokens according to PDF 32000-1 §7.2:
-- Whitespace and comment handling.
-- Balanced nested parentheses in literal strings.
+- Whitespace and comment handling via precomputed 256-byte lookup tables.
+- Balanced nested parentheses in literal strings with zero-copy fast path.
 - Escape sequence and octal sequence decoding in strings.
-- Hexadecimal strings with odd-nibble zero padding.
-- Names with #XX hexadecimal escape decoding.
-- Numbers, booleans, keywords, and structural delimiters.
+- Hexadecimal strings decoded directly from memoryviews via binascii.unhexlify.
+- Names with #XX escape decoding and bounded intern cache.
+- Zero-allocation arithmetic integer/float parsing and keyword lookup table.
+- Zero-copy stream boundary scanning via scan_stream_bounds().
 """
 
 from __future__ import annotations
 
+import binascii
+import codecs
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Any, Optional, Sequence
+import sys
+from typing import Any, Dict, Optional, Tuple, Union
 
-from anyconvert.common.reader import PDF_DELIMITERS, PDF_WHITESPACE, ByteReader
+from anyconvert.common.reader import (
+    PDF_STOP_TABLE,
+    PDF_WS_TABLE,
+    ByteReader,
+)
 from anyconvert.exceptions import PDFSyntaxError
 
 
@@ -32,28 +40,210 @@ class TokenType(Enum):
     EOF = auto()
 
 
+# Precomputed lookup table for hexadecimal ASCII bytes (0-9, A-F, a-f)
+_HEX_TABLE: bytes = bytes(
+    1 if ((0x30 <= b <= 0x39) or (0x41 <= b <= 0x46) or (0x61 <= b <= 0x66)) else 0
+    for b in range(256)
+)
+
+# Pre-populated keyword and operator map enabling zero-allocation lookups via memoryview
+_KEYWORD_MAP: Dict[Union[bytes, memoryview], Tuple[TokenType, Any]] = {
+    b"true": (TokenType.BOOLEAN, True),
+    b"false": (TokenType.BOOLEAN, False),
+    b"null": (TokenType.KEYWORD, "null"),
+    b"R": (TokenType.KEYWORD, "R"),
+    b"obj": (TokenType.KEYWORD, "obj"),
+    b"endobj": (TokenType.KEYWORD, "endobj"),
+    b"stream": (TokenType.KEYWORD, "stream"),
+    b"endstream": (TokenType.KEYWORD, "endstream"),
+    b"xref": (TokenType.KEYWORD, "xref"),
+    b"trailer": (TokenType.KEYWORD, "trailer"),
+    b"startxref": (TokenType.KEYWORD, "startxref"),
+    # Standard PDF content-stream operators
+    b"BT": (TokenType.KEYWORD, "BT"),
+    b"ET": (TokenType.KEYWORD, "ET"),
+    b"Tf": (TokenType.KEYWORD, "Tf"),
+    b"Td": (TokenType.KEYWORD, "Td"),
+    b"TD": (TokenType.KEYWORD, "TD"),
+    b"Tm": (TokenType.KEYWORD, "Tm"),
+    b"T*": (TokenType.KEYWORD, "T*"),
+    b"Tj": (TokenType.KEYWORD, "Tj"),
+    b"TJ": (TokenType.KEYWORD, "TJ"),
+    b"Tc": (TokenType.KEYWORD, "Tc"),
+    b"Tw": (TokenType.KEYWORD, "Tw"),
+    b"Tz": (TokenType.KEYWORD, "Tz"),
+    b"TL": (TokenType.KEYWORD, "TL"),
+    b"Tr": (TokenType.KEYWORD, "Tr"),
+    b"Ts": (TokenType.KEYWORD, "Ts"),
+    b"q": (TokenType.KEYWORD, "q"),
+    b"Q": (TokenType.KEYWORD, "Q"),
+    b"cm": (TokenType.KEYWORD, "cm"),
+    b"m": (TokenType.KEYWORD, "m"),
+    b"l": (TokenType.KEYWORD, "l"),
+    b"c": (TokenType.KEYWORD, "c"),
+    b"v": (TokenType.KEYWORD, "v"),
+    b"y": (TokenType.KEYWORD, "y"),
+    b"h": (TokenType.KEYWORD, "h"),
+    b"re": (TokenType.KEYWORD, "re"),
+    b"S": (TokenType.KEYWORD, "S"),
+    b"s": (TokenType.KEYWORD, "s"),
+    b"f": (TokenType.KEYWORD, "f"),
+    b"F": (TokenType.KEYWORD, "F"),
+    b"f*": (TokenType.KEYWORD, "f*"),
+    b"B": (TokenType.KEYWORD, "B"),
+    b"B*": (TokenType.KEYWORD, "B*"),
+    b"b": (TokenType.KEYWORD, "b"),
+    b"b*": (TokenType.KEYWORD, "b*"),
+    b"n": (TokenType.KEYWORD, "n"),
+    b"W": (TokenType.KEYWORD, "W"),
+    b"W*": (TokenType.KEYWORD, "W*"),
+    b"Do": (TokenType.KEYWORD, "Do"),
+    b"gs": (TokenType.KEYWORD, "gs"),
+    b"rg": (TokenType.KEYWORD, "rg"),
+    b"RG": (TokenType.KEYWORD, "RG"),
+    b"g": (TokenType.KEYWORD, "g"),
+    b"G": (TokenType.KEYWORD, "G"),
+    b"k": (TokenType.KEYWORD, "k"),
+    b"K": (TokenType.KEYWORD, "K"),
+    b"sc": (TokenType.KEYWORD, "sc"),
+    b"SC": (TokenType.KEYWORD, "SC"),
+    b"scn": (TokenType.KEYWORD, "scn"),
+    b"SCN": (TokenType.KEYWORD, "SCN"),
+    b"cs": (TokenType.KEYWORD, "cs"),
+    b"CS": (TokenType.KEYWORD, "CS"),
+    b"w": (TokenType.KEYWORD, "w"),
+    b"J": (TokenType.KEYWORD, "J"),
+    b"j": (TokenType.KEYWORD, "j"),
+    b"M": (TokenType.KEYWORD, "M"),
+    b"d": (TokenType.KEYWORD, "d"),
+    b"ri": (TokenType.KEYWORD, "ri"),
+    b"i": (TokenType.KEYWORD, "i"),
+    b"BDC": (TokenType.KEYWORD, "BDC"),
+    b"BMC": (TokenType.KEYWORD, "BMC"),
+    b"EMC": (TokenType.KEYWORD, "EMC"),
+    b"MP": (TokenType.KEYWORD, "MP"),
+    b"DP": (TokenType.KEYWORD, "DP"),
+    b"sh": (TokenType.KEYWORD, "sh"),
+    b"BI": (TokenType.KEYWORD, "BI"),
+    b"ID": (TokenType.KEYWORD, "ID"),
+    b"EI": (TokenType.KEYWORD, "EI"),
+}
+
+# Bounded intern cache for common PDF dictionary keys and font names
+_COMMON_NAMES: Tuple[bytes, ...] = (
+    b"Type",
+    b"Page",
+    b"Pages",
+    b"Catalog",
+    b"Font",
+    b"Resources",
+    b"Contents",
+    b"MediaBox",
+    b"CropBox",
+    b"BleedBox",
+    b"TrimBox",
+    b"ArtBox",
+    b"Kids",
+    b"Parent",
+    b"Count",
+    b"Length",
+    b"Filter",
+    b"FlateDecode",
+    b"DCTDecode",
+    b"JPXDecode",
+    b"LZWDecode",
+    b"ASCII85Decode",
+    b"ASCIIHexDecode",
+    b"DecodeParms",
+    b"Subtype",
+    b"Image",
+    b"Form",
+    b"Width",
+    b"Height",
+    b"ColorSpace",
+    b"DeviceRGB",
+    b"DeviceGray",
+    b"DeviceCMYK",
+    b"BitsPerComponent",
+    b"XObject",
+    b"ExtGState",
+    b"BaseFont",
+    b"Encoding",
+    b"ToUnicode",
+    b"FontDescriptor",
+    b"DescendantFonts",
+    b"Widths",
+    b"FirstChar",
+    b"LastChar",
+    b"WinAnsiEncoding",
+    b"Identity-H",
+    b"Type0",
+    b"Type1",
+    b"TrueType",
+    b"CIDFontType0",
+    b"CIDFontType2",
+    b"Info",
+    b"Root",
+    b"Size",
+    b"Prev",
+    b"Encrypt",
+    b"ID",
+    b"SMask",
+    b"BBox",
+    b"Matrix",
+    b"ProcSet",
+    b"PDF",
+    b"Text",
+    b"Rotate",
+    b"Annots",
+    b"F1",
+    b"F2",
+    b"F3",
+    b"F4",
+    b"F5",
+    b"F6",
+    b"F7",
+    b"F8",
+    b"F9",
+)
+_NAME_CACHE: Dict[Union[bytes, memoryview], str] = {
+    name: sys.intern(name.decode("ascii")) for name in _COMMON_NAMES
+}
+_NAME_CACHE_LIMIT = 4096
+_NAME_CACHE_MAX_LEN = 64
+
+_ENDSTREAM_BYTES = b"endstream"
+
+
 @dataclass(frozen=True, slots=True)
 class Token:
     """Represents a lexical token.
 
     Attributes:
         type: The category of token.
-        value: Decoded Python value (bool, int, float, str, bytes).
-        raw_bytes: Raw byte slice from the stream representing this token.
+        value: Decoded Python value (bool, int, float, str, bytes, or read-only memoryview).
+        raw_bytes: Zero-copy read-only memoryview (or bytes) slice representing this token.
         offset: Byte offset in the file where this token began.
     """
 
     type: TokenType
     value: Any
-    raw_bytes: bytes
+    raw_bytes: Union[memoryview, bytes]
     offset: int
+
+    @property
+    def raw_view(self) -> memoryview:
+        """Return token raw bytes as a read-only memoryview without copying."""
+        if isinstance(self.raw_bytes, memoryview):
+            return self.raw_bytes
+        return memoryview(self.raw_bytes).toreadonly()
 
     def __repr__(self) -> str:
         return f"Token(type={self.type.name}, value={self.value!r}, offset={self.offset})"
 
 
 class PDFLexer:
-    """High-performance lexical analyzer for PDF streams backed by ByteReader."""
+    """High-performance zero-copy lexical analyzer for PDF streams backed by ByteReader."""
 
     __slots__ = ("_reader", "_peeked")
 
@@ -97,11 +287,12 @@ class PDFLexer:
         reader.skip_whitespace_and_comments()
 
         if reader.is_eof:
-            return Token(TokenType.EOF, None, b"", reader.pos)
+            end_pos = reader.pos
+            return Token(TokenType.EOF, None, reader.view[end_pos:end_pos], end_pos)
 
+        view = reader.view
         offset = reader.pos
-        b = reader.peek_byte()
-        assert b is not None
+        b = view[offset]
 
         # 1. String literal: (...)
         if b == 0x28:  # '('
@@ -109,25 +300,26 @@ class PDFLexer:
 
         # 2. Dictionary delimiter << or Hex String <...>
         if b == 0x3C:  # '<'
-            if reader.match(b"<<", consume=True):
-                return Token(TokenType.DELIMITER, "<<", b"<<", offset)
+            if offset + 1 < reader.length and view[offset + 1] == 0x3C:
+                reader.seek(offset + 2)
+                return Token(TokenType.DELIMITER, "<<", view[offset : offset + 2], offset)
             return self._scan_hex_string()
 
         # 3. Dictionary close >>
         if b == 0x3E:  # '>'
-            if reader.match(b">>", consume=True):
-                return Token(TokenType.DELIMITER, ">>", b">>", offset)
-            # Standalone '>' is unexpected outside hex string or dictionary
-            reader.read_byte()
+            if offset + 1 < reader.length and view[offset + 1] == 0x3E:
+                reader.seek(offset + 2)
+                return Token(TokenType.DELIMITER, ">>", view[offset : offset + 2], offset)
+            reader.seek(offset + 1)
             raise PDFSyntaxError(f"Unexpected delimiter '>' at offset {offset}", offset=offset)
 
         # 4. Array delimiters [ and ]
         if b == 0x5B:  # '['
-            reader.read_byte()
-            return Token(TokenType.DELIMITER, "[", b"[", offset)
+            reader.seek(offset + 1)
+            return Token(TokenType.DELIMITER, "[", view[offset : offset + 1], offset)
         if b == 0x5D:  # ']'
-            reader.read_byte()
-            return Token(TokenType.DELIMITER, "]", b"]", offset)
+            reader.seek(offset + 1)
+            return Token(TokenType.DELIMITER, "]", view[offset : offset + 1], offset)
 
         # 5. Name: /Name
         if b == 0x2F:  # '/'
@@ -136,32 +328,106 @@ class PDFLexer:
         # 6. Numeric or Keyword / Identifier
         return self._scan_number_or_keyword()
 
+    def scan_stream_bounds(self, length_hint: Optional[int] = None) -> memoryview:
+        """Locate stream payload boundaries after 'stream' keyword with zero allocations.
+
+        Returns a read-only memoryview slice pointing directly into the backing buffer.
+        """
+        self._peeked = None
+        reader = self._reader
+        view = reader.view
+        length = reader.length
+        pos = reader.pos
+
+        # PDF 32000-1 §7.3.8.1: keyword 'stream' shall be followed by CRLF or LF
+        if pos < length:
+            first_eol = view[pos]
+            if first_eol == 0x0D:  # CR
+                pos += 1
+                if pos < length and view[pos] == 0x0A:  # CRLF
+                    pos += 1
+            elif first_eol == 0x0A:  # LF
+                pos += 1
+
+        start_stream_pos = pos
+        endstream_len = len(_ENDSTREAM_BYTES)
+        ws_tbl = PDF_WS_TABLE
+
+        # Fast path: validate explicit integer /Length directly on backing memoryview
+        if length_hint is not None and length_hint >= 0 and start_stream_pos + length_hint <= length:
+            check_pos = start_stream_pos + length_hint
+            while check_pos < length and ws_tbl[view[check_pos]]:
+                check_pos += 1
+            if reader.match_at(check_pos, _ENDSTREAM_BYTES):
+                reader.seek(check_pos + endstream_len)
+                return view[start_stream_pos : start_stream_pos + length_hint]
+
+        # Fallback: zero-copy search forward for 'endstream'
+        reader.seek(start_stream_pos)
+        end_idx = reader.find(_ENDSTREAM_BYTES, start=start_stream_pos)
+        if end_idx == -1:
+            raise PDFSyntaxError(
+                f"Missing 'endstream' keyword for stream starting at offset {start_stream_pos}",
+                offset=start_stream_pos,
+            )
+
+        # Trim trailing CR/LF immediately preceding 'endstream' without allocating
+        stream_end = end_idx
+        if stream_end > start_stream_pos:
+            last_byte = reader.byte_at(stream_end - 1)
+            if last_byte == 0x0A:
+                stream_end -= 1
+                if stream_end > start_stream_pos and reader.byte_at(stream_end - 1) == 0x0D:
+                    stream_end -= 1
+            elif last_byte == 0x0D:
+                stream_end -= 1
+
+        reader.seek(end_idx + endstream_len)
+        return view[start_stream_pos:stream_end]
+
     def _scan_literal_string(self) -> Token:
         """Scan a literal string enclosed in parentheses: (Text with (nested) parens)."""
         reader = self._reader
+        view = reader.view
+        length = reader.length
         start_offset = reader.pos
-        # Consume initial '('
-        reader.read_byte()
-
+        pos = start_offset + 1  # Skip initial '('
         depth = 1
-        out = bytearray()
+        out: Optional[bytearray] = None
 
-        while not reader.is_eof:
-            b = reader.read_byte()
+        while pos < length:
+            b = view[pos]
 
             if b == 0x28:  # '('
                 depth += 1
-                out.append(b)
+                if out is not None:
+                    out.append(b)
+                pos += 1
             elif b == 0x29:  # ')'
                 depth -= 1
+                pos += 1
                 if depth == 0:
-                    raw = bytes(reader.slice(start_offset, reader.pos))
-                    return Token(TokenType.STRING, bytes(out), raw, start_offset)
-                out.append(b)
+                    reader.seek(pos)
+                    raw_view = view[start_offset:pos]
+                    if out is None:
+                        # Zero-copy fast path: no backslash escapes present
+                        return Token(
+                            TokenType.STRING,
+                            view[start_offset + 1 : pos - 1],
+                            raw_view,
+                            start_offset,
+                        )
+                    return Token(TokenType.STRING, bytes(out), raw_view, start_offset)
+                if out is not None:
+                    out.append(b)
             elif b == 0x5C:  # '\' escape sequence
-                if reader.is_eof:
+                if out is None:
+                    out = bytearray(view[start_offset + 1 : pos])
+                pos += 1
+                if pos >= length:
                     break
-                esc = reader.read_byte()
+                esc = view[pos]
+                pos += 1
                 if esc == 0x6E:  # \n
                     out.append(0x0A)
                 elif esc == 0x72:  # \r
@@ -179,26 +445,28 @@ class PDFLexer:
                 elif esc == 0x5C:  # \\
                     out.append(0x5C)
                 elif 0x30 <= esc <= 0x37:  # Octal escape \ddd (1 to 3 digits)
-                    octal_digits = [esc]
+                    octal_val = esc - 0x30
                     for _ in range(2):
-                        nxt = reader.peek_byte()
-                        if nxt is not None and 0x30 <= nxt <= 0x37:
-                            octal_digits.append(reader.read_byte())
-                        else:
-                            break
-                    octal_val = int(bytes(octal_digits).decode("ascii"), 8)
+                        if pos < length:
+                            nxt = view[pos]
+                            if 0x30 <= nxt <= 0x37:
+                                octal_val = (octal_val << 3) | (nxt - 0x30)
+                                pos += 1
+                            else:
+                                break
                     out.append(octal_val & 0xFF)
-                elif esc in (0x0A, 0x0D):  # Line continuation: '\' followed by newline
-                    if esc == 0x0D and reader.peek_byte() == 0x0A:
-                        reader.read_byte()  # Consume LF of CRLF
-                    # Discard both backslash and newline
+                elif esc == 0x0A or esc == 0x0D:  # Line continuation
+                    if esc == 0x0D and pos < length and view[pos] == 0x0A:
+                        pos += 1
                     continue
                 else:
-                    # An unrecognized escape sequence: omit the backslash and retain the character
                     out.append(esc)
             else:
-                out.append(b)
+                if out is not None:
+                    out.append(b)
+                pos += 1
 
+        reader.seek(pos)
         raise PDFSyntaxError(
             f"Unterminated literal string starting at offset {start_offset}",
             offset=start_offset,
@@ -207,40 +475,60 @@ class PDFLexer:
     def _scan_hex_string(self) -> Token:
         """Scan a hexadecimal string enclosed in <...>: <48656C6C6F>."""
         reader = self._reader
+        view = reader.view
+        length = reader.length
         start_offset = reader.pos
-        # Consume initial '<'
-        reader.read_byte()
+        pos = start_offset + 1  # Skip initial '<'
+        hex_tbl = _HEX_TABLE
+        ws_tbl = PDF_WS_TABLE
+        hex_buf: Optional[bytearray] = None
 
-        hex_chars = bytearray()
-        while not reader.is_eof:
-            b = reader.read_byte()
+        while pos < length:
+            b = view[pos]
             if b == 0x3E:  # '>'
-                # Found end of hex string
-                # If odd number of digits, append '0' per PDF specification
-                if len(hex_chars) % 2 != 0:
-                    hex_chars.append(0x30)  # '0'
+                end_hex = pos
+                pos += 1
+                reader.seek(pos)
+                raw_view = view[start_offset:pos]
+                if hex_buf is None:
+                    hex_view = view[start_offset + 1 : end_hex]
+                    if len(hex_view) % 2 == 0:
+                        try:
+                            decoded = binascii.unhexlify(hex_view)
+                        except (binascii.Error, ValueError) as err:
+                            raise PDFSyntaxError(
+                                f"Malformed hex string at offset {start_offset}: {err}",
+                                offset=start_offset,
+                            ) from err
+                        return Token(TokenType.HEX_STRING, decoded, raw_view, start_offset)
+                    hex_buf = bytearray(hex_view)
+                if len(hex_buf) % 2 != 0:
+                    hex_buf.append(0x30)  # Pad trailing nibble with '0'
                 try:
-                    decoded = bytes.fromhex(hex_chars.decode("ascii"))
-                except ValueError as err:
+                    decoded = binascii.unhexlify(hex_buf)
+                except (binascii.Error, ValueError) as err:
                     raise PDFSyntaxError(
                         f"Malformed hex string at offset {start_offset}: {err}",
                         offset=start_offset,
                     ) from err
-
-                raw = bytes(reader.slice(start_offset, reader.pos))
-                return Token(TokenType.HEX_STRING, decoded, raw, start_offset)
-            elif b in PDF_WHITESPACE:
-                # Whitespace inside hex strings is ignored
+                return Token(TokenType.HEX_STRING, decoded, raw_view, start_offset)
+            if ws_tbl[b]:
+                if hex_buf is None:
+                    hex_buf = bytearray(view[start_offset + 1 : pos])
+                pos += 1
                 continue
-            elif (0x30 <= b <= 0x39) or (0x41 <= b <= 0x46) or (0x61 <= b <= 0x66):
-                # 0-9, A-F, a-f
-                hex_chars.append(b)
-            else:
-                raise PDFSyntaxError(
-                    f"Invalid character in hex string at offset {reader.pos - 1}: {chr(b)!r}",
-                    offset=reader.pos - 1,
-                )
+            if hex_tbl[b]:
+                if hex_buf is not None:
+                    hex_buf.append(b)
+                pos += 1
+                continue
+            reader.seek(pos + 1)
+            raise PDFSyntaxError(
+                f"Invalid character in hex string at offset {pos}: {chr(b)!r}",
+                offset=pos,
+            )
 
+        reader.seek(pos)
         raise PDFSyntaxError(
             f"Unterminated hex string starting at offset {start_offset}",
             offset=start_offset,
@@ -249,103 +537,142 @@ class PDFLexer:
     def _scan_name(self) -> Token:
         """Scan a PDF Name token: /Name#20With#20Spaces."""
         reader = self._reader
+        view = reader.view
+        length = reader.length
         start_offset = reader.pos
-        # Consume initial '/'
-        reader.read_byte()
+        pos = start_offset + 1  # Skip initial '/'
+        stop_tbl = PDF_STOP_TABLE
+        name_buf: Optional[bytearray] = None
 
-        name_bytes = bytearray()
-        while not reader.is_eof:
-            b = reader.peek_byte()
-            assert b is not None
-            if b in PDF_WHITESPACE or b in PDF_DELIMITERS:
+        while pos < length:
+            b = view[pos]
+            if stop_tbl[b]:
                 break
-
-            reader.read_byte()
             if b == 0x23:  # '#' hex escape per PDF 1.2+
-                if reader.remaining < 2:
-                    name_bytes.append(b)
+                if name_buf is None:
+                    name_buf = bytearray(view[start_offset + 1 : pos])
+                if pos + 2 >= length:
+                    name_buf.append(b)
+                    pos += 1
                     break
-                h1 = reader.read_byte()
-                h2 = reader.read_byte()
-                try:
-                    val = int(bytes([h1, h2]).decode("ascii"), 16)
-                    name_bytes.append(val)
-                except ValueError:
-                    name_bytes.append(b)
-                    name_bytes.append(h1)
-                    name_bytes.append(h2)
+                h1 = view[pos + 1]
+                h2 = view[pos + 2]
+                v1 = _hex_digit_value(h1)
+                v2 = _hex_digit_value(h2)
+                if v1 >= 0 and v2 >= 0:
+                    name_buf.append((v1 << 4) | v2)
+                    pos += 3
+                else:
+                    name_buf.append(b)
+                    name_buf.append(h1)
+                    name_buf.append(h2)
+                    pos += 3
             else:
-                name_bytes.append(b)
+                if name_buf is not None:
+                    name_buf.append(b)
+                pos += 1
 
-        # Decode as utf-8 or fallback to latin-1
+        reader.seek(pos)
+        raw_view = view[start_offset:pos]
+
+        if name_buf is None:
+            name_view = view[start_offset + 1 : pos]
+            cached = _NAME_CACHE.get(name_view)
+            if cached is not None:
+                return Token(TokenType.NAME, cached, raw_view, start_offset)
+            try:
+                name_str = codecs.utf_8_decode(name_view)[0]
+            except UnicodeDecodeError:
+                name_str = codecs.latin_1_decode(name_view)[0]
+            if len(_NAME_CACHE) < _NAME_CACHE_LIMIT and len(name_view) <= _NAME_CACHE_MAX_LEN:
+                # Copy key bytes so cache never pins a large backing PDF buffer
+                _NAME_CACHE[bytes(name_view)] = sys.intern(name_str)
+            return Token(TokenType.NAME, name_str, raw_view, start_offset)
+
         try:
-            name_str = name_bytes.decode("utf-8")
+            name_str = name_buf.decode("utf-8")
         except UnicodeDecodeError:
-            name_str = name_bytes.decode("latin-1")
-
-        raw = bytes(reader.slice(start_offset, reader.pos))
-        return Token(TokenType.NAME, name_str, raw, start_offset)
+            name_str = name_buf.decode("latin-1")
+        return Token(TokenType.NAME, name_str, raw_view, start_offset)
 
     def _scan_number_or_keyword(self) -> Token:
-        """Scan numeric literal or keyword token."""
+        """Scan numeric literal or keyword token directly over memoryview."""
         reader = self._reader
+        view = reader.view
+        length = reader.length
         start_offset = reader.pos
+        pos = start_offset
+        stop_tbl = PDF_STOP_TABLE
 
-        chars = bytearray()
-        while not reader.is_eof:
-            b = reader.peek_byte()
-            assert b is not None
-            if b in PDF_WHITESPACE or b in PDF_DELIMITERS:
-                break
-            chars.append(reader.read_byte())
+        while pos < length and not stop_tbl[view[pos]]:
+            pos += 1
 
-        raw = bytes(reader.slice(start_offset, reader.pos))
-        text = chars.decode("latin-1", errors="replace")
+        reader.seek(pos)
+        tok_view = view[start_offset:pos]
 
-        # 1. Booleans
-        if text == "true":
-            return Token(TokenType.BOOLEAN, True, raw, start_offset)
-        if text == "false":
-            return Token(TokenType.BOOLEAN, False, raw, start_offset)
+        # 1. Precomputed keywords, booleans, null, and operators (zero allocation)
+        kw_entry = _KEYWORD_MAP.get(tok_view)
+        if kw_entry is not None:
+            tok_type, tok_val = kw_entry
+            return Token(tok_type, tok_val, tok_view, start_offset)
 
-        # 2. Null
-        if text == "null":
-            return Token(TokenType.KEYWORD, "null", raw, start_offset)
+        # 2. Numeric parsing directly from bytes (zero str/bytes allocation)
+        tok_len = pos - start_offset
+        if tok_len > 0:
+            first_b = tok_view[0]
+            idx = 0
+            neg = False
+            if first_b == 0x2D:  # '-'
+                neg = True
+                idx = 1
+            elif first_b == 0x2B:  # '+'
+                idx = 1
 
-        # 3. Numeric: integer or float
-        # Fast numeric check
-        if _is_numeric(text):
-            try:
-                if "." in text:
-                    return Token(TokenType.NUMBER, float(text), raw, start_offset)
-                return Token(TokenType.NUMBER, int(text), raw, start_offset)
-            except ValueError:
-                pass
+            if idx < tok_len:
+                has_dot = False
+                has_digit = False
+                is_num = True
+                int_val = 0
+                for j in range(idx, tok_len):
+                    ch = tok_view[j]
+                    if 0x30 <= ch <= 0x39:
+                        has_digit = True
+                        if not has_dot:
+                            int_val = int_val * 10 + (ch - 0x30)
+                    elif ch == 0x2E and not has_dot:  # '.'
+                        has_dot = True
+                    else:
+                        is_num = False
+                        break
 
-        # 4. Keyword / Operator identifier
-        return Token(TokenType.KEYWORD, text, raw, start_offset)
+                if is_num and has_digit:
+                    if not has_dot:
+                        return Token(
+                            TokenType.NUMBER,
+                            -int_val if neg else int_val,
+                            tok_view,
+                            start_offset,
+                        )
+                    try:
+                        return Token(
+                            TokenType.NUMBER,
+                            float(tok_view),
+                            tok_view,
+                            start_offset,
+                        )
+                    except ValueError:
+                        pass
+
+        # 3. Uncached keyword / operator identifier
+        text = codecs.latin_1_decode(tok_view)[0]
+        return Token(TokenType.KEYWORD, text, tok_view, start_offset)
 
 
-def _is_numeric(s: str) -> bool:
-    """Check if string matches PDF numeric syntax (+/- digits . digits)."""
-    if not s:
-        return False
-    # Check leading sign
-    start = 1 if s[0] in ("+", "-") else 0
-    if start >= len(s):
-        return False
-
-    has_dot = False
-    has_digit = False
-
-    for ch in s[start:]:
-        if ch.isdigit():
-            has_digit = True
-        elif ch == ".":
-            if has_dot:
-                return False
-            has_dot = True
-        else:
-            return False
-
-    return has_digit
+def _hex_digit_value(b: int) -> int:
+    if 0x30 <= b <= 0x39:
+        return b - 0x30
+    if 0x41 <= b <= 0x46:
+        return b - 0x37
+    if 0x61 <= b <= 0x66:
+        return b - 0x57
+    return -1

@@ -25,8 +25,11 @@ from anyconvert.common.logging import (
     get_logger,
 )
 from anyconvert.common.reader import (
+    PDF_DELIM_TABLE,
     PDF_DELIMITERS,
+    PDF_STOP_TABLE,
     PDF_WHITESPACE,
+    PDF_WS_TABLE,
     BitReader,
     ByteReader,
 )
@@ -52,4 +55,7 @@ __all__ = [
     "BitReader",
     "PDF_WHITESPACE",
     "PDF_DELIMITERS",
+    "PDF_WS_TABLE",
+    "PDF_DELIM_TABLE",
+    "PDF_STOP_TABLE",
 ]
