@@ -28,7 +28,14 @@ def create_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "input",
         nargs="?",
-        help="Path to the input PDF file to convert.",
+        help="Path to the input document file to convert.",
+    )
+    parser.add_argument(
+        "--from",
+        "--source-format",
+        dest="source_format",
+        default=None,
+        help="Explicit source format override (auto-detected from input extension or content by default).",
     )
     parser.add_argument(
         "-f",
@@ -76,6 +83,11 @@ def create_parser() -> argparse.ArgumentParser:
         help="Export only detected tables (omit non-table prose or fallback text sheets).",
     )
     parser.add_argument(
+        "--list-converters",
+        action="store_true",
+        help="List all registered source-to-target converter pipelines and exit.",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -102,6 +114,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     parser = create_parser()
     args = parser.parse_args(argv)
+
+    if args.list_converters:
+        from anyconvert.converters import get_default_registry
+
+        sys.stdout.write(get_default_registry().format_converters_table() + "\n")
+        return 0
 
     # Recover cleanly if user writes `--extract-images input.pdf` without flag argument
     if not args.input and isinstance(args.extract_images, str) and args.extract_images:
@@ -155,6 +173,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             extract_images=extract_images_arg,
             table_index=args.table_index,
             export_tables_only=args.export_tables_only,
+            source_format=args.source_format,
         )
 
         if args.verbose:

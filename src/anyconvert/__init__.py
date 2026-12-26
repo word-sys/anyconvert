@@ -9,8 +9,12 @@ from __future__ import annotations
 
 from anyconvert.api import (
     ConversionMode,
+    ConverterRegistry,
+    ConverterRoute,
     convert,
     convert_bytes,
+    get_default_registry,
+    list_converters,
     pdf_to_document_ir,
 )
 from anyconvert.exceptions import (
@@ -49,6 +53,10 @@ __all__ = [
     "convert",
     "convert_bytes",
     "pdf_to_document_ir",
+    "ConverterRegistry",
+    "ConverterRoute",
+    "get_default_registry",
+    "list_converters",
     "ConversionMode",
     "DocumentIR",
     "DocumentPage",

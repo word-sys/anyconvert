@@ -13,6 +13,12 @@ import pathlib
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from anyconvert.common.reader import ByteReader
+from anyconvert.converters.dispatcher import (
+    ConversionOptions,
+    ConverterRegistry,
+    ConverterRoute,
+    get_default_registry,
+)
 from anyconvert.emitters.base import BaseEmitter, ConversionMode
 from anyconvert.emitters.csv import CsvEmitter
 from anyconvert.emitters.docx import DocxEmitter
@@ -330,11 +336,12 @@ def convert(
     extract_images: Optional[Union[bool, str, pathlib.Path]] = None,
     table_index: Optional[int] = None,
     export_tables_only: bool = False,
+    source_format: Optional[str] = None,
 ) -> bytes:
-    """Convert a PDF document into a target document format.
+    """Convert a supported document source into a target document format.
 
     Args:
-        input_path: File path, Path object, raw PDF bytes, ByteReader, or DocumentIR.
+        input_path: File path, Path object, raw bytes, ByteReader, or DocumentIR.
         output_format: Target format ('docx', 'pptx', 'odt', 'odp', 'txt', 'svg',
             'html', 'md', 'epub', 'rtf', 'typst', 'latex', 'json', 'csv', 'xlsx').
         output_path: Optional file path to write output. If None, output is only returned as bytes.
@@ -344,39 +351,39 @@ def convert(
             them in Markdown, Typst, and LaTeX outputs.
         table_index: Optional 0-based index to export only a specific table.
         export_tables_only: When True, export only detected tables and fail if no tables exist.
+        source_format: Optional explicit source format override (auto-detected by default).
 
     Returns:
         bytes: Converted document binary payload.
 
     Raises:
-        UnsupportedFormatError: If the requested output format is not supported.
+        UnsupportedFormatError: If the requested source or target format is not supported.
         ValueError: If mode is not 'flow' or 'canvas'.
         AnyConvertError: If parsing, layout, or serialization fails.
     """
     conv_mode = _resolve_conversion_mode(mode)
     img_dir, img_prefix = _resolve_image_extraction(extract_images, output_path)
-    emitter = _get_emitter(
-        output_format,
+    out_path = pathlib.Path(output_path) if output_path is not None else None
+
+    options = ConversionOptions(
+        mode=conv_mode,
+        password=password,
+        output_path=out_path,
         image_dir=img_dir,
         image_link_prefix=img_prefix,
         table_index=table_index,
         export_tables_only=export_tables_only,
     )
+    result_bytes = get_default_registry().convert(
+        source=input_path,
+        target_format=output_format,
+        source_format=source_format,
+        options=options,
+    )
 
-    doc_ir = pdf_to_document_ir(input_path, password=password, mode=conv_mode)
-    fmt_norm = output_format.lower().strip().lstrip(".")
-    if fmt_norm not in ("csv", "xlsx") and (export_tables_only or table_index is not None):
-        doc_ir = _filter_document_ir_tables(
-            doc_ir,
-            table_index=table_index,
-            export_tables_only=export_tables_only,
-        )
-    result_bytes = emitter.emit(doc_ir, mode=conv_mode)
-
-    if output_path is not None:
-        target_path = pathlib.Path(output_path)
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_bytes(result_bytes)
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(result_bytes)
 
     return result_bytes
 
@@ -389,11 +396,12 @@ def convert_bytes(
     extract_images: Optional[Union[bool, str, pathlib.Path]] = None,
     table_index: Optional[int] = None,
     export_tables_only: bool = False,
+    source_format: Optional[str] = None,
 ) -> bytes:
-    """Convert raw in-memory PDF bytes into target format bytes.
+    """Convert raw in-memory document bytes into target format bytes.
 
     Args:
-        pdf_bytes: Raw bytes of the PDF file.
+        pdf_bytes: Raw bytes of the input document.
         output_format: Target format ('docx', 'pptx', 'odt', 'odp', 'txt', 'svg',
             'html', 'md', 'epub', 'rtf', 'typst', 'latex', 'json', 'csv', 'xlsx').
         mode: Layout mode ('flow' or 'canvas').
@@ -401,6 +409,7 @@ def convert_bytes(
         extract_images: Optional image extraction directory path or True for default 'images/'.
         table_index: Optional 0-based index to export only a specific table.
         export_tables_only: When True, export only detected tables and fail if no tables exist.
+        source_format: Optional explicit source format override (auto-detected by default).
 
     Returns:
         bytes: Converted document binary payload.
@@ -414,12 +423,28 @@ def convert_bytes(
         extract_images=extract_images,
         table_index=table_index,
         export_tables_only=export_tables_only,
+        source_format=source_format,
+    )
+
+
+def list_converters(
+    source_format: Optional[str] = None,
+    target_format: Optional[str] = None,
+) -> List[ConverterRoute]:
+    """Return all registered (source_format, target_format) converter routes."""
+    return get_default_registry().list_routes(
+        source_format=source_format,
+        target_format=target_format,
     )
 
 
 __all__ = [
     "SUPPORTED_FORMATS",
     "ConversionMode",
+    "ConverterRegistry",
+    "ConverterRoute",
+    "get_default_registry",
+    "list_converters",
     "convert",
     "convert_bytes",
     "pdf_to_document_ir",
