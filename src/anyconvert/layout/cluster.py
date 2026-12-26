@@ -18,8 +18,14 @@ from anyconvert.typography.bidi import (
     has_rtl_chars,
     mirror_char,
     reorder_visual_runs_to_logical,
+    reorder_visual_text_to_logical,
     reorder_visual_token_strings,
     resolve_visual_run_levels,
+)
+from anyconvert.typography.shaping import (
+    has_arabic_presentation_forms,
+    is_presentation_forms_visual_order,
+    unshape_arabic,
 )
 
 
@@ -77,10 +83,22 @@ class TextLine:
 
 
 def _finalize_word_text(tokens: Sequence[str], apply_bidi: bool) -> str:
-    """Join word tokens, applying UAX #9 visual-to-logical reordering for multi-token RTL words."""
-    if not apply_bidi or len(tokens) <= 1 or not any(has_rtl_chars(t) for t in tokens):
+    """Join word tokens, applying UAX #9 reordering and Arabic Presentation Forms unshaping."""
+    if not apply_bidi:
         return "".join(tokens)
-    return reorder_visual_token_strings(tokens, base_direction="auto", unmirror=True)
+    if len(tokens) == 1:
+        word = tokens[0]
+        if has_arabic_presentation_forms(word):
+            if is_presentation_forms_visual_order(word):
+                word = reorder_visual_text_to_logical(word, base_direction="R")
+            return unshape_arabic(word)
+        return word
+    if not any(has_rtl_chars(t) for t in tokens):
+        return "".join(tokens)
+    reordered = reorder_visual_token_strings(tokens, base_direction="auto", unmirror=True)
+    if has_arabic_presentation_forms(reordered):
+        return unshape_arabic(reordered)
+    return reordered
 
 
 def cluster_characters_to_words(

@@ -36,6 +36,25 @@ from anyconvert.typography.bidi import (
     resolve_bidi_paragraph,
     resolve_visual_run_levels,
 )
+from anyconvert.typography.shaping import (
+    ARABIC_SHAPING_TABLE,
+    LAM_ALEF_LIGATURES,
+    TATWEEL,
+    ZWJ,
+    ZWNJ,
+    ArabicForm,
+    ArabicLetterForms,
+    JoiningType,
+    analyze_arabic_forms,
+    detect_presentation_form,
+    get_joining_type,
+    has_arabic_presentation_forms,
+    is_arabic_harakat,
+    is_presentation_forms_visual_order,
+    shape_arabic,
+    shape_arabic_for_display,
+    unshape_arabic,
+)
 
 __all__ = [
     "MAX_BIDI_DEPTH",
@@ -70,4 +89,22 @@ __all__ = [
     "resolve_visual_run_levels",
     "reorder_visual_runs_to_logical",
     "reorder_visual_token_strings",
+    # Arabic shaping
+    "TATWEEL",
+    "ZWJ",
+    "ZWNJ",
+    "JoiningType",
+    "ArabicForm",
+    "ArabicLetterForms",
+    "ARABIC_SHAPING_TABLE",
+    "LAM_ALEF_LIGATURES",
+    "is_arabic_harakat",
+    "get_joining_type",
+    "detect_presentation_form",
+    "has_arabic_presentation_forms",
+    "is_presentation_forms_visual_order",
+    "unshape_arabic",
+    "analyze_arabic_forms",
+    "shape_arabic",
+    "shape_arabic_for_display",
 ]

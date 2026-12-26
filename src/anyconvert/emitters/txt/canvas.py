@@ -8,6 +8,8 @@ from typing import Dict, List, Optional, Tuple
 
 from anyconvert.emitters.base import BaseEmitter, ConversionMode
 from anyconvert.exceptions import SerializationError
+from anyconvert.typography.bidi import has_rtl_chars
+from anyconvert.typography.shaping import shape_arabic_for_display
 from anyconvert.ir.model import (
     DocumentIR,
     DocumentPage,
@@ -413,6 +415,9 @@ class TxtCanvasEmitter(BaseEmitter):
         num_rows = len(grid)
         if not (0 <= start_row < num_rows):
             return
+
+        if has_rtl_chars(text):
+            text = shape_arabic_for_display(text)
 
         row_cells = grid[start_row]
         num_cols = len(row_cells)

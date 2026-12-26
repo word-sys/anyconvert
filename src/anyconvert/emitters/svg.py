@@ -20,6 +20,7 @@ from anyconvert.emitters.base import (
     xml_escape,
 )
 from anyconvert.exceptions import SerializationError
+from anyconvert.typography.bidi import detect_base_direction
 from anyconvert.ir.model import (
     BlockNode,
     DocumentIR,
@@ -224,7 +225,8 @@ class SvgEmitter(BaseEmitter):
             tspans.append(f'<tspan {" ".join(t_attrs)}>{xml_escape(r.text)}</tspan>')
 
         content = "".join(tspans)
-        return f'{indent}<text x="{x0:.1f}" y="{baseline_y:.1f}">{content}</text>'
+        dir_attr = ' direction="rtl"' if detect_base_direction(p.text) == "R" else ""
+        return f'{indent}<text x="{x0:.1f}" y="{baseline_y:.1f}"{dir_attr}>{content}</text>'
 
     def _render_image(self, img: ImageBlock, indent: str) -> str:
         """Render an ImageBlock into an embedded base64 SVG <image> element."""
