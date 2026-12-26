@@ -19,7 +19,11 @@ from anyconvert.pdf.typography.encodings import (
     resolve_differences,
 )
 from anyconvert.pdf.typography.font import BaseFont, FontMetrics
-from anyconvert.pdf.typography.sfnt import SFNTFont, SFNTTableRecord
+from anyconvert.pdf.typography.sfnt import (
+    GPOSClassKerningSubtable,
+    SFNTFont,
+    SFNTTableRecord,
+)
 from anyconvert.pdf.typography.type1 import (
     Type1Font,
     eexec_decrypt,
@@ -31,6 +35,7 @@ __all__ = [
     "FontMetrics",
     "BaseFont",
     "SFNTTableRecord",
+    "GPOSClassKerningSubtable",
     "SFNTFont",
     "Type1Font",
     "eexec_decrypt",

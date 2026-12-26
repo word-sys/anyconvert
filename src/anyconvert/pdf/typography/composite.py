@@ -370,3 +370,14 @@ class CompositeFont(BaseFont):
             if w != self._embedded_font.metrics.default_width:
                 return w
         return self._default_width
+
+    def to_unicode(self, char_code: int) -> str:
+        """Translate CID to Unicode via /ToUnicode CMap, falling back to embedded SFNT GSUB/cmap."""
+        if char_code in self.to_unicode_map:
+            return self.to_unicode_map[char_code]
+        if isinstance(self._embedded_font, SFNTFont):
+            gid = self.cid_to_gid(char_code)
+            resolved = self._embedded_font.glyph_id_to_unicode(gid)
+            if resolved is not None:
+                return resolved
+        return super().to_unicode(char_code)
