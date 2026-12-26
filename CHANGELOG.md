@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.1.17] - 2026-12-26
+
+### Added
+- **Universal Bidirectional Converter Registry & Dispatcher (`anyconvert.converters`)**: Added unified hub-and-spoke and direct converter registry (`ConverterRegistry`, `ConverterRoute`, `ConversionOptions`, `detect_source_format`, `normalize_format`, `build_default_registry`, `get_default_registry`, `reset_default_registry`) with `--list-converters` and `--from`/`--source-format` CLI flags and `list_converters()` Python API.
+- **Markdown-to-Document Converter (`md_to_ir.py`)**: Pure-Python CommonMark + GFM parser (`markdown_to_document_ir`, `parse_inline_markdown`) supporting YAML frontmatter, ATX/Setext headings, inline styling/links/escapes, fenced code, blockquotes, lists/task checklists, GFM pipe tables, local/Data URI images, and spatial pagination into all 15 target formats.
+- **DOCX-to-Document Converter (`docx_to_ir.py`)**: Pure-Python WordprocessingML parser (`docx_to_document_ir`) extracting core metadata, style inheritance (`word/styles.xml`), numbering definitions (`word/numbering.xml`), sections/headers/footers, paragraphs/runs/hyperlinks/drawings, tracked changes, page breaks, and tables (with `gridSpan`, `vMerge` consolidation, shading, borders, and nested tables).
+- **HTML5-to-Document Converter (`html_to_ir.py`)**: Pure-Python `html.parser` DOM parser (`html_to_document_ir`) with BOM/meta charset decoding, implicit tag auto-closing, metadata extraction, semantic headings/lists/tables/blockquotes/pre/dl/hr, inline CSS overrides, Base64/SVG Data URIs, local images, inline SVG serialization, and `HTMLEmitter` round-trip support.
+- **Image-to-Document & Image-to-PDF 1.4 Converter (`image_to_ir.py`)**: Pure-Python image header probing (PNG, JPEG, WebP, BMP, GIF, TIFF, SVG), uncompressed BMP-to-PNG transcoding (8/24/32-bit), natural folder sorting, multi-image CLI input (`extra_inputs`), adaptive/fixed page sizing, and direct multi-page PDF 1.4 generation (`images_to_pdf`, `document_ir_images_to_pdf`) with `/DCTDecode`, `/FlateDecode` (including `/SMask` alpha), and `/JPXDecode`.
+- **Advanced Multilingual Typography & Font Subsystems (`anyconvert.typography`)**: Added pure-Python UAX #9 bidirectional reordering (`bidi.py`), Arabic cursive joining and Presentation Forms shaping/unshaping (`shaping.py`), CJK classification and Kinsoku Shori line breaking (`cjk.py`), OpenType `GSUB`/`GPOS`/`kern`/`post` parsing in `sfnt.py`, and cross-platform metric-compatible font fallback tables (`word/fontTable.xml` and ODF `<office:font-face-decls>`) with character tracking/width micro-adjustments.
+
+### Changed
+- **Zero-Copy `memoryview` Overhaul in `ByteReader` & `PDFLexer`**: Backed `ByteReader` with read-only 1D `memoryview`s, added 256-byte `PDF_WS_TABLE`/`PDF_DELIM_TABLE`/`PDF_STOP_TABLE` lookup tables, eliminated buffer copies in `match()`/`find()`/`rfind()`/`sub_reader()` (with bounded 64 KiB chunked fallback for external views), added zero-copy literal string, hex string, name cache, numeric, and `scan_stream_bounds()` fast paths in `PDFLexer`, and updated `PDFParser`, `ContentInterpreter`, and `SecurityHandler` to consume `memoryview` cleanly.
+- **CLI & API Format Expansion**: Added `pdf` to `SUPPORTED_FORMATS` and CLI `-f/--format` choices, plus multi-file positional `extra_inputs` for combining multiple images or screenshot folders into a single document.
+
+---
+
 ## [0.1.16] - 2026-12-20
 
 ### Added

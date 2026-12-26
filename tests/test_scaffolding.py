@@ -39,7 +39,7 @@ class TestScaffoldingAndPackaging(unittest.TestCase):
 
     def test_package_metadata(self) -> None:
         """Verify top-level package metadata."""
-        self.assertEqual(anyconvert.__version__, "0.1.16")
+        self.assertEqual(anyconvert.__version__, "0.1.17")
         self.assertTrue(isinstance(anyconvert.__author__, str))
         self.assertEqual(anyconvert.__license__, "Apache-2.0")
 
