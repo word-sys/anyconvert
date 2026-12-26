@@ -25,6 +25,7 @@ from anyconvert.emitters.docx.drawing import (
 from anyconvert.emitters.docx.numbering import build_default_numbering_xml
 from anyconvert.emitters.docx.styles import build_default_styles_xml
 from anyconvert.exceptions import SerializationError
+from anyconvert.typography.bidi import detect_base_direction, has_rtl_chars
 from anyconvert.ir.model import (
     Alignment,
     BlockNode,
@@ -386,7 +387,11 @@ class DocxEmitter(BaseEmitter):
                 f'      <w:numPr><w:ilvl w:val="{ilvl}"/><w:numId w:val="{num_id}"/></w:numPr>'
             )
 
-        # 4. Spacing (sequence #21)
+        # 4. Bidirectional RTL paragraph flag (sequence #19)
+        if detect_base_direction(p.text) == "R":
+            p_pr_elements.append("      <w:bidi/>")
+
+        # 5. Spacing (sequence #21)
         sp_before = pt_to_dxa(p.space_before)
         sp_after = pt_to_dxa(p.space_after)
         line_val = int(round(240 * p.line_spacing)) if p.line_spacing > 0 else 240
@@ -440,8 +445,10 @@ class DocxEmitter(BaseEmitter):
 
         font = run.font_name or "Calibri"
         used_fonts.add(font)
+        run_has_rtl = has_rtl_chars(run.text)
+        cs_attr = f' w:cs="{xml_escape(font)}"' if run_has_rtl else ""
         r_pr_elements.append(
-            f'        <w:rFonts w:ascii="{xml_escape(font)}" w:hAnsi="{xml_escape(font)}"/>'
+            f'        <w:rFonts w:ascii="{xml_escape(font)}" w:hAnsi="{xml_escape(font)}"{cs_attr}/>'
         )
 
         if run.is_bold:
@@ -462,6 +469,8 @@ class DocxEmitter(BaseEmitter):
         sz_val = pt_to_half_pt(run.font_size)
         r_pr_elements.append(f'        <w:sz w:val="{sz_val}"/>')
         r_pr_elements.append(f'        <w:szCs w:val="{sz_val}"/>')
+        if run_has_rtl:
+            r_pr_elements.append("        <w:rtl/>")
 
         r_pr_str = ""
         if r_pr_elements:

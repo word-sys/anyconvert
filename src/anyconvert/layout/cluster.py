@@ -14,6 +14,13 @@ from anyconvert.common.color import Color
 from anyconvert.common.geometry import BoundingBox, Point
 from anyconvert.layout.spatial import normalize_bbox_pdf_to_doc, normalize_point_pdf_to_doc
 from anyconvert.pdf.content.interpreter import TextElement
+from anyconvert.typography.bidi import (
+    has_rtl_chars,
+    mirror_char,
+    reorder_visual_runs_to_logical,
+    reorder_visual_token_strings,
+    resolve_visual_run_levels,
+)
 
 
 @dataclass(slots=True)
@@ -28,6 +35,7 @@ class TextWord:
     color: Color
     is_bold: bool = False
     is_italic: bool = False
+    is_rtl: bool = False
     is_underline: bool = False
     elements: List[TextElement] = field(default_factory=list)
 
@@ -55,6 +63,7 @@ class TextLine:
     color: Color
     is_bold: bool = False
     is_italic: bool = False
+    is_rtl: bool = False
 
     @property
     def width(self) -> float:
@@ -67,10 +76,18 @@ class TextLine:
         return self.bbox.height
 
 
+def _finalize_word_text(tokens: Sequence[str], apply_bidi: bool) -> str:
+    """Join word tokens, applying UAX #9 visual-to-logical reordering for multi-token RTL words."""
+    if not apply_bidi or len(tokens) <= 1 or not any(has_rtl_chars(t) for t in tokens):
+        return "".join(tokens)
+    return reorder_visual_token_strings(tokens, base_direction="auto", unmirror=True)
+
+
 def cluster_characters_to_words(
     elements: Sequence[TextElement],
     page_height: Optional[float] = None,
     space_width_factor: float = 0.15,
+    apply_bidi: bool = True,
 ) -> List[TextWord]:
     """Cluster raw text elements into words using geometric adjacency and font metrics.
 
@@ -170,7 +187,7 @@ def cluster_characters_to_words(
             if curr_text and curr_bbox is not None:
                 words.append(
                     TextWord(
-                        text="".join(curr_text),
+                        text=_finalize_word_text(curr_text, apply_bidi),
                         bbox=curr_bbox,
                         baseline_y=curr_baseline,
                         font_name=curr_font,
@@ -229,7 +246,7 @@ def cluster_characters_to_words(
             # Flush completed word
             words.append(
                 TextWord(
-                    text="".join(curr_text),
+                    text=_finalize_word_text(curr_text, apply_bidi),
                     bbox=curr_bbox,
                     baseline_y=curr_baseline,
                     font_name=curr_font,
@@ -255,7 +272,7 @@ def cluster_characters_to_words(
     if curr_text and curr_bbox is not None:
         words.append(
             TextWord(
-                text="".join(curr_text),
+                text=_finalize_word_text(curr_text, apply_bidi),
                 bbox=curr_bbox,
                 baseline_y=curr_baseline,
                 font_name=curr_font,
@@ -273,6 +290,7 @@ def cluster_characters_to_words(
 def cluster_words_to_lines(
     words: Sequence[TextWord],
     vertical_overlap_ratio: float = 0.4,
+    apply_bidi: bool = True,
 ) -> List[TextLine]:
     """Group words into horizontal lines based on baseline alignment and vertical overlap.
 
@@ -337,7 +355,7 @@ def cluster_words_to_lines(
                 split_groups[-1].append(w)
 
         for grp in split_groups:
-            # Merge bounding box
+            # Merge bounding box before reordering (geometry is invariant under logical order)
             x0 = min(w.bbox.x0 for w in grp)
             y0 = min(w.bbox.y0 for w in grp)
             x1 = max(w.bbox.x1 for w in grp)
@@ -345,6 +363,42 @@ def cluster_words_to_lines(
             line_bbox = BoundingBox(x0, y0, x1, y1)
 
             avg_base = sum(w.baseline_y for w in grp) / len(grp)
+
+            # Reorder visually ordered words into logical reading order when RTL text is present
+            line_has_rtl = apply_bidi and any(has_rtl_chars(w.text) for w in grp)
+            if line_has_rtl:
+                base_dir, levels = resolve_visual_run_levels(
+                    [w.text for w in grp], base_direction="auto"
+                )
+                order = reorder_visual_runs_to_logical(
+                    list(range(len(grp))),
+                    lambda idx: grp[idx].text,
+                    base_direction=base_dir,
+                )
+                reordered_grp: List[TextWord] = []
+                for idx in order:
+                    word = grp[idx]
+                    if len(word.text) == 1 and (levels[idx] & 1) == 1:
+                        mirrored = mirror_char(word.text)
+                        if mirrored != word.text:
+                            word = TextWord(
+                                text=mirrored,
+                                bbox=word.bbox,
+                                baseline_y=word.baseline_y,
+                                font_name=word.font_name,
+                                font_size=word.font_size,
+                                color=word.color,
+                                is_bold=word.is_bold,
+                                is_italic=word.is_italic,
+                                is_underline=word.is_underline,
+                                elements=word.elements,
+                            )
+                    reordered_grp.append(word)
+                grp = reordered_grp
+                line_is_rtl = base_dir == "R"
+            else:
+                line_is_rtl = False
+
             line_text = " ".join(w.text for w in grp)
 
             # Statistical dominant font attributes
@@ -369,6 +423,7 @@ def cluster_words_to_lines(
                     color=dominant_color,
                     is_bold=has_bold,
                     is_italic=has_italic,
+                    is_rtl=line_is_rtl,
                 )
             )
 

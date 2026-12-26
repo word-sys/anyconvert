@@ -13,6 +13,7 @@ from typing import List, Optional, Sequence, Tuple
 
 from anyconvert.common.color import Color
 from anyconvert.emitters.base import color_to_hex, xml_escape
+from anyconvert.typography.bidi import detect_base_direction
 from anyconvert.ir.model import (
     Alignment,
     BlockNode,
@@ -175,7 +176,8 @@ class FlowHTMLRenderer:
 
         for p in items:
             runs_html = self._render_runs_for_list_item(p)
-            lines.append(f'{indent}  <li>{runs_html}</li>')
+            dir_attr = ' dir="rtl"' if detect_base_direction(p.text) == "R" else ""
+            lines.append(f'{indent}  <li{dir_attr}>{runs_html}</li>')
 
         lines.append(f'{indent}</{tag}>')
         return "\n".join(lines)
@@ -224,6 +226,9 @@ class FlowHTMLRenderer:
 
         attrs: List[str] = []
         styles: List[str] = []
+
+        if detect_base_direction(p.text) == "R":
+            attrs.append('dir="rtl"')
 
         if p.alignment == Alignment.CENTER:
             styles.append("text-align: center;")

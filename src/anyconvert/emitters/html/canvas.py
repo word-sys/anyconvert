@@ -13,6 +13,7 @@ from typing import List, Optional, Sequence
 
 from anyconvert.common.color import Color
 from anyconvert.emitters.base import color_to_hex, xml_escape
+from anyconvert.typography.bidi import detect_base_direction
 from anyconvert.ir.model import (
     BlockNode,
     DocumentIR,
@@ -228,8 +229,9 @@ class CanvasHTMLRenderer:
 
         runs_html = "".join(self.render_run(r) for r in p.runs)
         style_str = " ".join(styles)
+        dir_attr = ' dir="rtl"' if detect_base_direction(p.text) == "R" else ""
 
-        return f'{indent}<div class="canvas-element canvas-text" style="{style_str}">{runs_html}</div>'
+        return f'{indent}<div class="canvas-element canvas-text"{dir_attr} style="{style_str}">{runs_html}</div>'
 
     def render_run(self, r: TextRun) -> str:
         """Render an individual TextRun into an inline styled <span>."""

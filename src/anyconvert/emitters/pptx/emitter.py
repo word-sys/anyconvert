@@ -81,6 +81,7 @@ from anyconvert.packaging.opc import (
     RT_VIEWPROPS,
 )
 from anyconvert.pdf.filters.jpx import jpx_to_rgba
+from anyconvert.typography.bidi import detect_base_direction, has_rtl_chars
 from anyconvert.utils.png import encode_rgba_png
 
 
@@ -402,6 +403,8 @@ class PptxEmitter(BaseEmitter):
         h_emu = pt_to_emu(bbox.height)
 
         algn_val = _ALIGN_MAP.get(p.alignment, "l")
+        is_rtl_para = detect_base_direction(p.text) == "R"
+        rtl_attr = ' rtl="1"' if is_rtl_para else ""
 
         runs_xml: List[str] = []
         for run in p.runs:
@@ -412,11 +415,12 @@ class PptxEmitter(BaseEmitter):
             strike_val = ' strike="sngStrike"' if run.is_strikethrough else ""
             hex_c = color_to_hex(run.color)
             font_name = xml_escape(run.font_name or "Calibri")
+            cs_elem = f'\n                <a:cs typeface="{font_name}"/>' if has_rtl_chars(run.text) else ""
 
             runs_xml.append(f"""            <a:r>
               <a:rPr sz="{sz_val}"{b_val}{i_val}{u_val}{strike_val}>
                 <a:solidFill><a:srgbClr val="{hex_c}"/></a:solidFill>
-                <a:latin typeface="{font_name}"/>
+                <a:latin typeface="{font_name}"/>{cs_elem}
               </a:rPr>
               <a:t>{xml_escape(run.text)}</a:t>
             </a:r>""")
@@ -446,7 +450,7 @@ class PptxEmitter(BaseEmitter):
           </a:bodyPr>
           <a:lstStyle/>
           <a:p>
-            <a:pPr algn="{algn_val}"/>
+            <a:pPr algn="{algn_val}"{rtl_attr}/>
 {runs_str}
           </a:p>
         </p:txBody>
