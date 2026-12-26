@@ -15,6 +15,7 @@ from anyconvert.api import (
     convert_bytes,
     get_default_registry,
     list_converters,
+    markdown_to_document_ir,
     pdf_to_document_ir,
 )
 from anyconvert.exceptions import (
@@ -53,6 +54,7 @@ __all__ = [
     "convert",
     "convert_bytes",
     "pdf_to_document_ir",
+    "markdown_to_document_ir",
     "ConverterRegistry",
     "ConverterRoute",
     "get_default_registry",

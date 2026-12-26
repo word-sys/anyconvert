@@ -19,6 +19,7 @@ from anyconvert.converters.dispatcher import (
     ConverterRoute,
     get_default_registry,
 )
+from anyconvert.converters.md_to_ir import markdown_to_document_ir
 from anyconvert.emitters.base import BaseEmitter, ConversionMode
 from anyconvert.emitters.csv import CsvEmitter
 from anyconvert.emitters.docx import DocxEmitter
@@ -448,4 +449,5 @@ __all__ = [
     "convert",
     "convert_bytes",
     "pdf_to_document_ir",
+    "markdown_to_document_ir",
 ]

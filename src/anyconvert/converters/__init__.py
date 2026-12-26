@@ -17,6 +17,10 @@ from anyconvert.converters.dispatcher import (
     normalize_format,
     reset_default_registry,
 )
+from anyconvert.converters.md_to_ir import (
+    markdown_to_document_ir,
+    parse_inline_markdown,
+)
 
 __all__ = [
     "FORMAT_ALIASES",
@@ -32,4 +36,6 @@ __all__ = [
     "build_default_registry",
     "get_default_registry",
     "reset_default_registry",
+    "markdown_to_document_ir",
+    "parse_inline_markdown",
 ]

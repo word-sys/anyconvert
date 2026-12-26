@@ -510,6 +510,21 @@ def _read_ir_passthrough(source: SourceInput, _options: ConversionOptions) -> Do
     return source
 
 
+def _read_markdown_to_ir(source: SourceInput, options: ConversionOptions) -> DocumentIR:
+    from anyconvert.converters.md_to_ir import markdown_to_document_ir
+
+    if isinstance(source, DocumentIR):
+        return source
+    split_hr = bool(options.extra.get("split_pages_on_hr", False))
+    base_dir_opt = options.extra.get("base_dir")
+    eff_base_dir = pathlib.Path(base_dir_opt) if isinstance(base_dir_opt, (str, pathlib.Path)) else None
+    return markdown_to_document_ir(
+        source,
+        base_dir=eff_base_dir,
+        split_pages_on_hr=split_hr,
+    )
+
+
 def build_default_registry() -> ConverterRegistry:
     """Construct a ConverterRegistry preloaded with all built-in readers and emitters."""
     from anyconvert.emitters.csv import CsvEmitter
@@ -532,6 +547,7 @@ def build_default_registry() -> ConverterRegistry:
 
     # Built-in source readers
     registry.register_reader("pdf", _read_pdf_to_ir, description="PDF 1.0-2.0 parser")
+    registry.register_reader("md", _read_markdown_to_ir, description="CommonMark / GFM parser")
     registry.register_reader("json", _read_json_to_ir, description="DocumentIR JSON AST v1.0")
     registry.register_reader("ir", _read_ir_passthrough, description="In-memory DocumentIR")
 
