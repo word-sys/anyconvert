@@ -531,6 +531,20 @@ def _read_docx_to_ir(source: SourceInput, _options: ConversionOptions) -> Docume
     return docx_to_document_ir(source)
 
 
+def _read_html_to_ir(source: SourceInput, options: ConversionOptions) -> DocumentIR:
+    from anyconvert.converters.html_to_ir import html_to_document_ir
+
+    if isinstance(source, DocumentIR):
+        return source
+    base_dir_opt = options.extra.get("base_dir")
+    eff_base_dir = (
+        pathlib.Path(base_dir_opt)
+        if isinstance(base_dir_opt, (str, pathlib.Path))
+        else None
+    )
+    return html_to_document_ir(source, base_dir=eff_base_dir)
+
+
 def build_default_registry() -> ConverterRegistry:
     """Construct a ConverterRegistry preloaded with all built-in readers and emitters."""
     from anyconvert.emitters.csv import CsvEmitter
@@ -554,6 +568,7 @@ def build_default_registry() -> ConverterRegistry:
     # Built-in source readers
     registry.register_reader("pdf", _read_pdf_to_ir, description="PDF 1.0-2.0 parser")
     registry.register_reader("docx", _read_docx_to_ir, description="WordprocessingML (DOCX) parser")
+    registry.register_reader("html", _read_html_to_ir, description="HTML5 DOM parser")
     registry.register_reader("md", _read_markdown_to_ir, description="CommonMark / GFM parser")
     registry.register_reader("json", _read_json_to_ir, description="DocumentIR JSON AST v1.0")
     registry.register_reader("ir", _read_ir_passthrough, description="In-memory DocumentIR")

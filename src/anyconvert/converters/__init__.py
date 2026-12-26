@@ -18,6 +18,7 @@ from anyconvert.converters.dispatcher import (
     reset_default_registry,
 )
 from anyconvert.converters.docx_to_ir import docx_to_document_ir
+from anyconvert.converters.html_to_ir import html_to_document_ir
 from anyconvert.converters.md_to_ir import (
     markdown_to_document_ir,
     parse_inline_markdown,
@@ -40,4 +41,5 @@ __all__ = [
     "markdown_to_document_ir",
     "parse_inline_markdown",
     "docx_to_document_ir",
+    "html_to_document_ir",
 ]
