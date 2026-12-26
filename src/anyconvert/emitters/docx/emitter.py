@@ -26,6 +26,7 @@ from anyconvert.emitters.docx.numbering import build_default_numbering_xml
 from anyconvert.emitters.docx.styles import build_default_styles_xml
 from anyconvert.exceptions import SerializationError
 from anyconvert.typography.bidi import detect_base_direction, has_rtl_chars
+from anyconvert.typography.cjk import has_cjk_chars
 from anyconvert.ir.model import (
     Alignment,
     BlockNode,
@@ -387,7 +388,11 @@ class DocxEmitter(BaseEmitter):
                 f'      <w:numPr><w:ilvl w:val="{ilvl}"/><w:numId w:val="{num_id}"/></w:numPr>'
             )
 
-        # 4. Bidirectional RTL paragraph flag (sequence #19)
+        # 4. CJK Kinsoku Shori line-breaking flag (sequence #13)
+        if has_cjk_chars(p.text):
+            p_pr_elements.append("      <w:kinsoku/>")
+
+        # 5. Bidirectional RTL paragraph flag (sequence #19)
         if detect_base_direction(p.text) == "R":
             p_pr_elements.append("      <w:bidi/>")
 
@@ -446,9 +451,11 @@ class DocxEmitter(BaseEmitter):
         font = run.font_name or "Calibri"
         used_fonts.add(font)
         run_has_rtl = has_rtl_chars(run.text)
+        run_has_cjk = has_cjk_chars(run.text)
+        ea_attr = f' w:eastAsia="{xml_escape(font)}"' if run_has_cjk else ""
         cs_attr = f' w:cs="{xml_escape(font)}"' if run_has_rtl else ""
         r_pr_elements.append(
-            f'        <w:rFonts w:ascii="{xml_escape(font)}" w:hAnsi="{xml_escape(font)}"{cs_attr}/>'
+            f'        <w:rFonts w:ascii="{xml_escape(font)}" w:hAnsi="{xml_escape(font)}"{ea_attr}{cs_attr}/>'
         )
 
         if run.is_bold:

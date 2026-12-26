@@ -22,6 +22,11 @@ from anyconvert.typography.bidi import (
     reorder_visual_token_strings,
     resolve_visual_run_levels,
 )
+from anyconvert.typography.cjk import (
+    has_cjk_chars,
+    is_cjk_no_space_char,
+    join_cjk_tokens,
+)
 from anyconvert.typography.shaping import (
     has_arabic_presentation_forms,
     is_presentation_forms_visual_order,
@@ -241,9 +246,18 @@ def cluster_characters_to_words(
         max_size = max(curr_size, el.font_size, 1.0)
         same_line = baseline_delta <= 0.35 * max_size
 
-        # b. Horizontal proximity
+        # b. Horizontal proximity (relaxed slightly for CJK ideographs/kana tracking)
         h_gap = tok_bbox.x0 - curr_bbox.x1
-        space_threshold = max_size * space_width_factor
+        eff_factor = space_width_factor
+        if (
+            curr_text
+            and curr_text[-1]
+            and tok_text
+            and is_cjk_no_space_char(curr_text[-1][-1])
+            and is_cjk_no_space_char(tok_text[0])
+        ):
+            eff_factor = max(space_width_factor, 0.35)
+        space_threshold = max_size * eff_factor
         close_enough = -0.2 * max_size <= h_gap <= space_threshold
 
         # c. Compatible style
@@ -417,8 +431,6 @@ def cluster_words_to_lines(
             else:
                 line_is_rtl = False
 
-            line_text = " ".join(w.text for w in grp)
-
             # Statistical dominant font attributes
             font_counts: dict[str, int] = {}
             for w in grp:
@@ -429,6 +441,14 @@ def cluster_words_to_lines(
             dominant_color = grp[0].color
             has_bold = any(w.is_bold for w in grp)
             has_italic = any(w.is_italic for w in grp)
+
+            if not line_is_rtl and any(has_cjk_chars(w.text) for w in grp):
+                gaps = [grp[i + 1].bbox.x0 - grp[i].bbox.x1 for i in range(len(grp) - 1)]
+                line_text = join_cjk_tokens(
+                    [w.text for w in grp], gaps_pt=gaps, font_size=dominant_size
+                )
+            else:
+                line_text = " ".join(w.text for w in grp)
 
             final_lines.append(
                 TextLine(

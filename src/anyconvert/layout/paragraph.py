@@ -12,6 +12,7 @@ from typing import List, Optional, Sequence
 
 from anyconvert.common.geometry import BoundingBox
 from anyconvert.layout.cluster import TextLine
+from anyconvert.typography.cjk import join_cjk_tokens
 
 
 class Alignment(Enum):
@@ -43,7 +44,7 @@ class ParagraphCluster:
     @property
     def text(self) -> str:
         """Joined plaintext of all lines in paragraph."""
-        return " ".join(line.text for line in self.lines if line.text)
+        return join_cjk_tokens([line.text for line in self.lines if line.text])
 
     @property
     def font_name(self) -> str:

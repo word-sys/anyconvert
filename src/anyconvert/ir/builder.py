@@ -65,6 +65,7 @@ from anyconvert.pdf.content.interpreter import (
 )
 from anyconvert.pdf.graphics.image import PDFImage
 from anyconvert.pdf.xref import XRefResolver
+from anyconvert.typography.cjk import should_insert_space
 from anyconvert.utils.png import encode_gray_png
 
 
@@ -116,7 +117,16 @@ def _words_to_runs(words: Sequence[TextWord]) -> List[TextRun]:
             and w.is_underline == curr_underline
         )
 
-        word_str = w.text + (" " if i < len(words) - 1 else "")
+        add_space = False
+        if i < len(words) - 1:
+            nxt = words[i + 1]
+            eff_size = max(w.font_size, nxt.font_size, 1.0)
+            same_line = abs(nxt.baseline_y - w.baseline_y) <= 0.4 * eff_size
+            gap_pt = (nxt.bbox.x0 - w.bbox.x1) if same_line else None
+            add_space = should_insert_space(
+                w.text, nxt.text, gap_pt=gap_pt, font_size=eff_size
+            )
+        word_str = w.text + (" " if add_space else "")
 
         if same_style:
             curr_text.append(word_str)
@@ -191,7 +201,9 @@ def _paragraph_cluster_to_dir(p: ParagraphCluster, preserve_line_breaks: bool = 
                         bbox=last_r.bbox,
                     )
                 else:
-                    if not last_r.text.endswith(" "):
+                    if not last_r.text.endswith(" ") and should_insert_space(
+                        last_r.text, p.lines[line_idx + 1].text
+                    ):
                         line_runs[-1] = TextRun(
                             text=last_r.text + " ",
                             font_name=last_r.font_name,
