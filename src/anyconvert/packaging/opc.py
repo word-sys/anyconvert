@@ -59,6 +59,9 @@ CT_WORDPROCESSING_FOOTER = (
 CT_WORDPROCESSING_FONTTABLE = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"
 )
+CT_FONT_ODTTF = "application/vnd.openxmlformats-officedocument.obfuscatedFont"
+CT_FONT_TTF = "application/x-font-ttf"
+CT_FONT_OTF = "application/vnd.ms-opentype"
 
 CT_PRESENTATION_DOCUMENT = (
     "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"
@@ -105,6 +108,9 @@ RT_SETTINGS = (
 )
 RT_FONTTABLE = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable"
+)
+RT_FONT = (
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/font"
 )
 RT_HEADER = (
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
@@ -603,6 +609,31 @@ class OPCPackage:
 
             return pkg
 
+    def register_font_table(
+        self,
+        font_table_xml: bytes,
+        document_part_name: str = "word/document.xml",
+        part_name: str = "word/fontTable.xml",
+    ) -> OPCPart:
+        """Add fontTable.xml to the package and link it from document_part_name via RT_FONTTABLE."""
+        norm_ft_name = normalize_part_name(part_name)
+        ft_part = self.add_part(
+            norm_ft_name,
+            font_table_xml,
+            content_type=CT_WORDPROCESSING_FONTTABLE,
+        )
+        norm_doc_name = normalize_part_name(document_part_name)
+        doc_part = self.parts.get(norm_doc_name)
+        if doc_part is not None:
+            has_rel = any(r.rel_type == RT_FONTTABLE for r in doc_part.relationships.values())
+            if not has_rel:
+                base_dir = posixpath.dirname(norm_doc_name)
+                rel_target = (
+                    posixpath.relpath(norm_ft_name, base_dir) if base_dir else norm_ft_name
+                )
+                doc_part.add_relationship(RT_FONTTABLE, rel_target)
+        return ft_part
+
     def validate_relationships(self) -> None:
         """Verify that every Internal relationship resolves to an existing part in this package."""
         for rel in self.package_relationships.values():
@@ -705,6 +736,9 @@ __all__ = [
     "CT_WORDPROCESSING_HEADER",
     "CT_WORDPROCESSING_FOOTER",
     "CT_WORDPROCESSING_FONTTABLE",
+    "CT_FONT_ODTTF",
+    "CT_FONT_TTF",
+    "CT_FONT_OTF",
     "CT_PRESENTATION_DOCUMENT",
     "CT_PRESENTATION_SLIDE",
     "CT_PRESENTATION_SLIDELAYOUT",
@@ -720,6 +754,7 @@ __all__ = [
     "RT_NUMBERING",
     "RT_SETTINGS",
     "RT_FONTTABLE",
+    "RT_FONT",
     "RT_HEADER",
     "RT_FOOTER",
     "RT_IMAGE",

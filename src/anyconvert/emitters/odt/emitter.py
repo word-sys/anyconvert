@@ -14,6 +14,10 @@ from anyconvert.emitters.base import (
     color_to_hex,
     xml_escape,
 )
+from anyconvert.emitters.docx.styles import (
+    build_odf_font_face_decls_xml,
+    compute_run_tracking_adjustment,
+)
 from anyconvert.emitters.odt.content import render_vector_path_odt
 from anyconvert.exceptions import SerializationError
 from anyconvert.ir.model import (
@@ -80,13 +84,18 @@ class OdtEmitter(BaseEmitter):
         pkg = ODFPackage(mimetype=MIMETYPE_ODT)
 
         first_page = doc_ir.pages[0]
+        used_fonts: Set[str] = set()
 
-        # 1. Build content.xml and collect embedded images
-        content_xml = self._build_content_xml(doc_ir=doc_ir, pkg=pkg, mode=mode)
+        # 1. Build content.xml and collect embedded images and used fonts
+        content_xml = self._build_content_xml(
+            doc_ir=doc_ir, pkg=pkg, mode=mode, used_fonts=used_fonts
+        )
         pkg.add_part("content.xml", content_xml, media_type=MEDIA_TYPE_TEXT_XML)
 
-        # 2. Build styles.xml (page layouts, header/footer)
-        styles_xml = self._build_styles_xml(first_page=first_page, mode=mode)
+        # 2. Build styles.xml (page layouts, font-face declarations, header/footer)
+        styles_xml = self._build_styles_xml(
+            first_page=first_page, mode=mode, used_fonts=used_fonts
+        )
         pkg.add_part("styles.xml", styles_xml, media_type=MEDIA_TYPE_TEXT_XML)
 
         # 3. Build meta.xml
@@ -100,6 +109,7 @@ class OdtEmitter(BaseEmitter):
         doc_ir: DocumentIR,
         pkg: ODFPackage,
         mode: ConversionMode,
+        used_fonts: Optional[Set[str]] = None,
     ) -> bytes:
         """Generate content.xml with automatic styles and body content."""
         auto_styles: List[str] = []
@@ -107,10 +117,11 @@ class OdtEmitter(BaseEmitter):
 
         # Style registries to deduplicate automatic styles
         p_style_map: Dict[Tuple[str, str, str, str, str, str], str] = {}
-        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str] = {}
+        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool, int], str] = {}
         col_style_map: Dict[float, str] = {}
         cell_style_map: Dict[Tuple[Optional[str], str], str] = {}
-        used_fonts: Set[str] = set()
+        if used_fonts is None:
+            used_fonts = set()
 
         # Default graphic frame style (transparent background, no borders, no padding)
         auto_styles.append(
@@ -208,11 +219,9 @@ class OdtEmitter(BaseEmitter):
             '                         xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"',
             '                         office:version="1.3">',
         ]
-        if used_fonts:
-            xml_lines.append('  <office:font-face-decls>')
-            for f in sorted(used_fonts):
-                xml_lines.append(f'    <style:font-face style:name="{xml_escape(f)}" svg:font-family="{xml_escape(f)}"/>')
-            xml_lines.append('  </office:font-face-decls>')
+        font_decls = build_odf_font_face_decls_xml(used_fonts)
+        if font_decls:
+            xml_lines.append(font_decls)
         xml_lines.extend([
             '  <office:automatic-styles>',
             "\n".join(auto_styles),
@@ -232,7 +241,7 @@ class OdtEmitter(BaseEmitter):
         pkg: ODFPackage,
         auto_styles: List[str],
         p_style_map: Dict[Tuple[str, str, str, str, str, str], str],
-        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
+        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool, int], str],
         col_style_map: Dict[float, str],
         cell_style_map: Dict[Tuple[Optional[str], str], str],
         image_counter: List[int],
@@ -290,7 +299,7 @@ class OdtEmitter(BaseEmitter):
         p: Paragraph,
         auto_styles: List[str],
         p_style_map: Dict[Tuple[str, str, str, str, str, str], str],
-        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
+        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool, int], str],
         used_fonts: Set[str],
         page_num: int,
         page_width: float = 595.3,
@@ -388,13 +397,14 @@ class OdtEmitter(BaseEmitter):
         self,
         run: TextRun,
         auto_styles: List[str],
-        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
+        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool, int], str],
         used_fonts: Set[str],
     ) -> str:
         """Render a TextRun to <text:span>."""
         font = run.font_name or "Helvetica"
         used_fonts.add(font)
         hex_c = _color_to_odf(run.color)
+        spacing_dxa, _ = compute_run_tracking_adjustment(run)
         t_key = (
             font,
             round(run.font_size, 1),
@@ -403,6 +413,7 @@ class OdtEmitter(BaseEmitter):
             run.is_italic,
             run.is_underline,
             run.is_strikethrough,
+            spacing_dxa,
         )
 
         if t_key not in t_style_map:
@@ -415,6 +426,8 @@ class OdtEmitter(BaseEmitter):
                 f'fo:font-size="{run.font_size:.1f}pt"',
                 f'fo:color="{hex_c}"',
             ]
+            if spacing_dxa != 0:
+                props.append(f'fo:letter-spacing="{spacing_dxa / 20.0:.2f}pt"')
             if run.is_bold:
                 props.append('fo:font-weight="bold"')
             if run.is_italic:
@@ -444,7 +457,7 @@ class OdtEmitter(BaseEmitter):
         table: Table,
         auto_styles: List[str],
         p_style_map: Dict[Tuple[str, str, str, str, str, str], str],
-        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool], str],
+        t_style_map: Dict[Tuple[str, float, str, bool, bool, bool, bool, int], str],
         col_style_map: Dict[float, str],
         cell_style_map: Dict[Tuple[Optional[str], str], str],
         used_fonts: Set[str],
@@ -614,8 +627,9 @@ class OdtEmitter(BaseEmitter):
         self,
         first_page: DocumentPage,
         mode: ConversionMode = ConversionMode.FLOW,
+        used_fonts: Optional[Set[str]] = None,
     ) -> bytes:
-        """Generate styles.xml declaring page layout, margins, and headers/footers."""
+        """Generate styles.xml declaring font faces, page layout, margins, and headers/footers."""
         w_pt = f"{first_page.width:.1f}pt"
         h_pt = f"{first_page.height:.1f}pt"
         if mode == ConversionMode.CANVAS:
@@ -647,6 +661,9 @@ class OdtEmitter(BaseEmitter):
                 f'    </style:footer>'
             )
 
+        font_decls_xml = build_odf_font_face_decls_xml(used_fonts or ())
+        font_decls_block = f"\n{font_decls_xml}" if font_decls_xml else ""
+
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
                         xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
@@ -659,7 +676,7 @@ class OdtEmitter(BaseEmitter):
                         xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"
                         xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"
                         xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0"
-                        office:version="1.3">
+                        office:version="1.3">{font_decls_block}
   <office:styles>
     <style:style style:name="Standard" style:family="paragraph" style:class="text"/>
     <style:style style:name="Heading" style:family="paragraph" style:parent-style-name="Standard" style:next-style-name="Standard">

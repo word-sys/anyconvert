@@ -23,7 +23,11 @@ from anyconvert.emitters.docx.drawing import (
     svg_path_to_drawingml,
 )
 from anyconvert.emitters.docx.numbering import build_default_numbering_xml
-from anyconvert.emitters.docx.styles import build_default_styles_xml
+from anyconvert.emitters.docx.styles import (
+    build_default_styles_xml,
+    build_font_table_xml,
+    compute_run_tracking_adjustment,
+)
 from anyconvert.exceptions import SerializationError
 from anyconvert.typography.bidi import detect_base_direction, has_rtl_chars
 from anyconvert.typography.cjk import has_cjk_chars
@@ -272,7 +276,6 @@ class DocxEmitter(BaseEmitter):
         doc_part.add_relationship(RT_STYLES, "styles.xml")
         doc_part.add_relationship(RT_NUMBERING, "numbering.xml")
         doc_part.add_relationship(RT_SETTINGS, "settings.xml")
-        doc_part.add_relationship(RT_FONTTABLE, "fontTable.xml")
 
         if header_rel_id:
             doc_part.add_relationship(RT_HEADER, "header1.xml", rel_id=header_rel_id)
@@ -284,11 +287,11 @@ class DocxEmitter(BaseEmitter):
             if target.startswith("media/"):
                 doc_part.add_relationship(RT_IMAGE, target, rel_id=rel_id)
 
-        # 5. Add fontTable.xml
-        pkg.add_part(
-            "word/fontTable.xml",
+        # 5. Register metric-compatible fontTable.xml and relationship
+        pkg.register_font_table(
             self._build_font_table_xml(used_fonts),
-            content_type=CT_WORDPROCESSING_FONTTABLE,
+            document_part_name="word/document.xml",
+            part_name="word/fontTable.xml",
         )
 
         # 6. Add docProps/core.xml & app.xml
@@ -303,6 +306,7 @@ class DocxEmitter(BaseEmitter):
             content_type=CT_EXTENDED_PROPERTIES,
         )
 
+        pkg.validate_relationships()
         return pkg.to_bytes()
 
     def _render_block(
@@ -471,6 +475,13 @@ class DocxEmitter(BaseEmitter):
         hex_c = color_to_hex(run.color)
         if hex_c != "000000" or is_heading:
             r_pr_elements.append(f'        <w:color w:val="{hex_c}"/>')
+
+        # Character spacing & width scaling micro-adjustments for metric-compatible fallbacks
+        spacing_dxa, width_scale_pct = compute_run_tracking_adjustment(run)
+        if spacing_dxa != 0:
+            r_pr_elements.append(f'        <w:spacing w:val="{spacing_dxa}"/>')
+        if width_scale_pct is not None:
+            r_pr_elements.append(f'        <w:w w:val="{width_scale_pct}"/>')
 
         # Font size (in half-points)
         sz_val = pt_to_half_pt(run.font_size)
@@ -730,18 +741,8 @@ class DocxEmitter(BaseEmitter):
 
     @staticmethod
     def _build_font_table_xml(fonts: Set[str]) -> bytes:
-        """Generate word/fontTable.xml content."""
-        lines = [
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
-            '<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">',
-        ]
-        for f in sorted(fonts):
-            escaped_f = xml_escape(f)
-            lines.append(f'  <w:font w:name="{escaped_f}">')
-            lines.append(f'    <w:pitch w:val="variable"/>')
-            lines.append(f'  </w:font>')
-        lines.append("</w:fonts>")
-        return "\n".join(lines).encode("utf-8")
+        """Generate word/fontTable.xml with metric-compatible <w:altName> fallbacks."""
+        return build_font_table_xml(fonts)
 
     @staticmethod
     def _build_core_properties_xml(metadata: Dict[str, str]) -> bytes:
