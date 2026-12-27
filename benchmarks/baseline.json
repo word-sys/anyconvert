@@ -1,0 +1,150 @@
+{
+  "schema_version": "1.0",
+  "anyconvert_version": "0.1.17",
+  "python_version": "3.13.9",
+  "platform": "Linux-x86_64",
+  "cpu_count": 12,
+  "timestamp_utc": "2026-12-27T10:24:15Z",
+  "results": [
+    {
+      "name": "lexer_zero_copy_stream",
+      "category": "lexer",
+      "pages": 1,
+      "input_bytes": 1048705,
+      "output_bytes": 189240,
+      "elapsed_sec": 1.591384,
+      "throughput_mb_s": 0.6285,
+      "pages_per_sec": 0.628,
+      "peak_memory_mb": 0.0016,
+      "extra": {
+        "tokens": 189240
+      }
+    },
+    {
+      "name": "lazy_open_500p",
+      "category": "document",
+      "pages": 500,
+      "input_bytes": 272673,
+      "output_bytes": 500,
+      "elapsed_sec": 0.021832,
+      "throughput_mb_s": 11.9108,
+      "pages_per_sec": 22901.765,
+      "peak_memory_mb": 0.2193,
+      "extra": {
+        "cached_objects": 3
+      }
+    },
+    {
+      "name": "lru_stream_200p",
+      "category": "document",
+      "pages": 200,
+      "input_bytes": 101276,
+      "output_bytes": 238104,
+      "elapsed_sec": 0.095707,
+      "throughput_mb_s": 1.0092,
+      "pages_per_sec": 2089.716,
+      "peak_memory_mb": 0.1868,
+      "extra": {
+        "evictions": 338
+      }
+    },
+    {
+      "name": "convert_docx_seq",
+      "category": "conversion",
+      "pages": 40,
+      "input_bytes": 27662,
+      "output_bytes": 11744,
+      "elapsed_sec": 18.492823,
+      "throughput_mb_s": 0.0014,
+      "pages_per_sec": 2.163,
+      "peak_memory_mb": 20.2829,
+      "extra": {
+        "jobs": 1
+      }
+    },
+    {
+      "name": "convert_docx_parallel",
+      "category": "conversion",
+      "pages": 40,
+      "input_bytes": 27662,
+      "output_bytes": 11744,
+      "elapsed_sec": 6.389495,
+      "throughput_mb_s": 0.0041,
+      "pages_per_sec": 6.26,
+      "peak_memory_mb": 3.5291,
+      "extra": {
+        "jobs": 4
+      }
+    },
+    {
+      "name": "convert_multi_format_docx",
+      "category": "conversion",
+      "pages": 20,
+      "input_bytes": 16264,
+      "output_bytes": 41712,
+      "elapsed_sec": 7.394928,
+      "throughput_mb_s": 0.0021,
+      "pages_per_sec": 2.705,
+      "peak_memory_mb": 9.3388,
+      "extra": {
+        "format": "docx"
+      }
+    },
+    {
+      "name": "convert_multi_format_html",
+      "category": "conversion",
+      "pages": 20,
+      "input_bytes": 16264,
+      "output_bytes": 81688,
+      "elapsed_sec": 7.300433,
+      "throughput_mb_s": 0.0021,
+      "pages_per_sec": 2.74,
+      "peak_memory_mb": 9.3383,
+      "extra": {
+        "format": "html"
+      }
+    },
+    {
+      "name": "convert_multi_format_md",
+      "category": "conversion",
+      "pages": 20,
+      "input_bytes": 16264,
+      "output_bytes": 20899,
+      "elapsed_sec": 7.318081,
+      "throughput_mb_s": 0.0021,
+      "pages_per_sec": 2.733,
+      "peak_memory_mb": 9.3383,
+      "extra": {
+        "format": "md"
+      }
+    },
+    {
+      "name": "convert_multi_format_pptx",
+      "category": "conversion",
+      "pages": 20,
+      "input_bytes": 16264,
+      "output_bytes": 75204,
+      "elapsed_sec": 7.345752,
+      "throughput_mb_s": 0.0021,
+      "pages_per_sec": 2.723,
+      "peak_memory_mb": 9.3383,
+      "extra": {
+        "format": "pptx"
+      }
+    },
+    {
+      "name": "convert_multi_format_json",
+      "category": "conversion",
+      "pages": 20,
+      "input_bytes": 16264,
+      "output_bytes": 1082854,
+      "elapsed_sec": 7.409695,
+      "throughput_mb_s": 0.0021,
+      "pages_per_sec": 2.699,
+      "peak_memory_mb": 9.3383,
+      "extra": {
+        "format": "json"
+      }
+    }
+  ]
+}
