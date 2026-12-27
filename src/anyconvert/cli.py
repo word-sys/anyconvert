@@ -88,6 +88,14 @@ def create_parser() -> argparse.ArgumentParser:
         help="Export only detected tables (omit non-table prose or fallback text sheets).",
     )
     parser.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=1,
+        metavar="N",
+        help="Number of parallel worker processes for PDFs over 20 pages (0 = auto CPU count).",
+    )
+    parser.add_argument(
         "--list-converters",
         action="store_true",
         help="List all registered source-to-target converter pipelines and exit.",
@@ -133,6 +141,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.input = args.extract_images
             args.extract_images = ""
 
+    if args.jobs < 0:
+        sys.stderr.write(f"Error: --jobs must be >= 0, got {args.jobs}.\n")
+        return 1
+
     raw_inputs = ([args.input] if args.input else []) + list(args.extra_inputs or [])
     if not raw_inputs:
         parser.print_help(sys.stderr)
@@ -175,6 +187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             + (f", ExtractImages: {args.extract_images or 'images'}" if extract_images_arg else "")
             + (f", TableIndex: {args.table_index}" if args.table_index is not None else "")
             + (", ExportTablesOnly: True" if args.export_tables_only else "")
+            + (f", Jobs: {args.jobs}" if args.jobs != 1 else "")
             + "\n"
         )
 
@@ -192,6 +205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             table_index=args.table_index,
             export_tables_only=args.export_tables_only,
             source_format=args.source_format,
+            jobs=args.jobs,
         )
 
         if args.verbose:

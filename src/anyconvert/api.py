@@ -8,6 +8,7 @@ Provides zero-dependency unified conversion functions:
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import pathlib
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -53,7 +54,12 @@ from anyconvert.exceptions import (
 from anyconvert.ir.builder import DocumentIRBuilder
 from anyconvert.ir.model import BlockNode, DocumentIR, DocumentPage, Table
 from anyconvert.layout.cluster import cluster_characters_to_words, cluster_words_to_lines
-from anyconvert.layout.flow import detect_repeating_headers_footers
+from anyconvert.layout.flow import (
+    detect_repeating_headers_footers,
+    is_footer_candidate,
+    is_header_candidate,
+    is_page_number_pattern,
+)
 from anyconvert.pdf.content.interpreter import ContentInterpreter, InterpreterOutput
 from anyconvert.pdf.document import PDFDocument
 from anyconvert.pdf.parser import PDFArray, PDFDict, PDFIndirectRef
@@ -247,10 +253,213 @@ def _filter_document_ir_tables(
     return DocumentIR(pages=filtered_pages, metadata=dict(doc_ir.metadata))
 
 
+PARALLEL_PAGE_THRESHOLD: int = 20
+
+# Module-level worker state initialized once per worker process (fork & spawn safe)
+_WORKER_DOC: Optional[PDFDocument] = None
+_WORKER_BUILDER: Optional[DocumentIRBuilder] = None
+_WORKER_INTERPRETED: Dict[int, Tuple[InterpreterOutput, float, float]] = {}
+
+
+def _resolve_jobs(jobs: int) -> int:
+    """Validate and normalize the requested worker process count."""
+    if isinstance(jobs, bool) or not isinstance(jobs, int):
+        raise TypeError(f"jobs must be an int, got {type(jobs).__name__}")
+    if jobs < 0:
+        raise ValueError(f"jobs must be >= 0, got {jobs}")
+    if jobs == 0:
+        return max(1, os.cpu_count() or 1)
+    return jobs
+
+
+def _partition_page_indices(page_count: int, num_chunks: int) -> List[List[int]]:
+    """Split ``range(page_count)`` evenly into contiguous non-empty index chunks."""
+    if page_count <= 0:
+        return []
+    k = max(1, min(page_count, num_chunks))
+    base, rem = divmod(page_count, k)
+    chunks: List[List[int]] = []
+    start = 0
+    for idx in range(k):
+        size = base + (1 if idx < rem else 0)
+        chunks.append(list(range(start, start + size)))
+        start += size
+    return chunks
+
+
+def _interpret_single_page(
+    doc: PDFDocument, page_idx: int
+) -> Tuple[InterpreterOutput, float, float]:
+    """Interpret one PDF page into ``(InterpreterOutput, width_pt, height_pt)``."""
+    page_dict = doc.get_page(page_idx)
+    x0, y0, x1, y1 = doc.get_page_box(page_dict)
+    page_w = max(1.0, abs(x1 - x0))
+    page_h = max(1.0, abs(y1 - y0))
+
+    raw_res = page_dict.get("Resources")
+    if isinstance(raw_res, PDFIndirectRef):
+        raw_res = doc.resolver.dereference(raw_res)
+    page_res = raw_res if isinstance(raw_res, PDFDict) else PDFDict()
+
+    content_bytes = doc.get_page_content_bytes(page_dict)
+    interpreter = ContentInterpreter(resources=page_res, resolver=doc.resolver)
+    output = interpreter.interpret(content_bytes)
+    return output, page_w, page_h
+
+
+def _extract_margin_candidates(
+    lines: Sequence[Any],
+    page_height: float = 792.0,
+    top_margin: float = 72.0,
+    bottom_margin: float = 72.0,
+) -> Tuple[Set[str], Set[str]]:
+    """Extract per-page header/footer text candidates matching detect_repeating_headers_footers."""
+    p_headers: Set[str] = set()
+    p_footers: Set[str] = set()
+    for line in lines:
+        text = str(line.text).strip()
+        if not text or is_page_number_pattern(text):
+            continue
+        if is_header_candidate(line, page_height, top_margin):
+            p_headers.add(text)
+        elif is_footer_candidate(line, page_height, bottom_margin):
+            p_footers.add(text)
+    return p_headers, p_footers
+
+
+def _init_pdf_worker(worker_source: Union[str, bytes], password: str) -> None:
+    """Initialize lazy PDFDocument and DocumentIRBuilder once per worker process."""
+    global _WORKER_DOC, _WORKER_BUILDER, _WORKER_INTERPRETED
+    doc = PDFDocument(worker_source, auth_key=password)
+    _WORKER_DOC = doc
+    _WORKER_BUILDER = DocumentIRBuilder(resolver=doc.resolver)
+    _WORKER_INTERPRETED = {}
+
+
+def _worker_interpret_chunk(
+    page_indices: List[int],
+) -> List[Tuple[int, Set[str], Set[str]]]:
+    """Interpret a chunk of pages in a worker and return compact margin candidates."""
+    assert _WORKER_DOC is not None
+    results: List[Tuple[int, Set[str], Set[str]]] = []
+    for page_idx in page_indices:
+        output, page_w, page_h = _interpret_single_page(_WORKER_DOC, page_idx)
+        _WORKER_INTERPRETED[page_idx] = (output, page_w, page_h)
+        words = cluster_characters_to_words(output.text_elements, page_height=page_h)
+        lines = cluster_words_to_lines(words)
+        p_headers, p_footers = _extract_margin_candidates(lines)
+        results.append((page_idx, p_headers, p_footers))
+    return results
+
+
+def _worker_build_chunk(
+    task: Tuple[List[int], Set[str], Set[str], str],
+) -> List[Tuple[int, DocumentPage]]:
+    """Build final DocumentPage objects in a worker for a chunk of page indices."""
+    assert _WORKER_DOC is not None and _WORKER_BUILDER is not None
+    page_indices, known_headers, known_footers, mode_value = task
+    conv_mode = _resolve_conversion_mode(mode_value)
+    built: List[Tuple[int, DocumentPage]] = []
+    for page_idx in page_indices:
+        cached = _WORKER_INTERPRETED.pop(page_idx, None)
+        if cached is None:
+            output, page_w, page_h = _interpret_single_page(_WORKER_DOC, page_idx)
+        else:
+            output, page_w, page_h = cached
+        page = _WORKER_BUILDER.build_page(
+            output=output,
+            page_width=page_w,
+            page_height=page_h,
+            page_number=page_idx + 1,
+            known_headers=known_headers,
+            known_footers=known_footers,
+            mode=conv_mode,
+        )
+        built.append((page_idx, page))
+    return built
+
+
+def _process_pages_parallel(
+    worker_source: Union[str, bytes],
+    password: str,
+    page_count: int,
+    conv_mode: ConversionMode,
+    worker_count: int,
+) -> List[DocumentPage]:
+    """Interpret and build PDF pages across a multiprocessing worker pool."""
+    chunks = _partition_page_indices(page_count, worker_count)
+    with multiprocessing.Pool(
+        processes=worker_count,
+        initializer=_init_pdf_worker,
+        initargs=(worker_source, password),
+    ) as pool:
+        margin_chunks = pool.map(_worker_interpret_chunk, chunks)
+
+        header_counts: Dict[str, int] = {}
+        footer_counts: Dict[str, int] = {}
+        for chunk_res in margin_chunks:
+            for _, p_headers, p_footers in chunk_res:
+                for h in p_headers:
+                    header_counts[h] = header_counts.get(h, 0) + 1
+                for f in p_footers:
+                    footer_counts[f] = footer_counts.get(f, 0) + 1
+
+        known_headers = {h for h, count in header_counts.items() if count >= 2}
+        known_footers = {f for f, count in footer_counts.items() if count >= 2}
+
+        build_tasks = [
+            (chunk, known_headers, known_footers, conv_mode.value) for chunk in chunks
+        ]
+        built_chunks = pool.map(_worker_build_chunk, build_tasks)
+
+    ordered: List[Tuple[int, DocumentPage]] = [
+        item for chunk_pages in built_chunks for item in chunk_pages
+    ]
+    ordered.sort(key=lambda pair: pair[0])
+    return [page for _, page in ordered]
+
+
+def _process_pages_sequential(
+    doc: PDFDocument,
+    ir_builder: DocumentIRBuilder,
+    conv_mode: ConversionMode,
+) -> List[DocumentPage]:
+    """Interpret and build all PDF pages sequentially in the current process."""
+    interpreted_pages: List[Tuple[InterpreterOutput, float, float]] = []
+    pages_lines: List[List[Any]] = []
+
+    for page_idx in range(doc.page_count):
+        output, page_w, page_h = _interpret_single_page(doc, page_idx)
+        interpreted_pages.append((output, page_w, page_h))
+        words = cluster_characters_to_words(output.text_elements, page_height=page_h)
+        lines = cluster_words_to_lines(words)
+        pages_lines.append(lines)
+
+    known_headers: Set[str] = set()
+    known_footers: Set[str] = set()
+    if len(pages_lines) > 1:
+        known_headers, known_footers = detect_repeating_headers_footers(pages_lines)
+
+    pages: List[DocumentPage] = []
+    for page_idx, (output, page_w, page_h) in enumerate(interpreted_pages):
+        built_page = ir_builder.build_page(
+            output=output,
+            page_width=page_w,
+            page_height=page_h,
+            page_number=page_idx + 1,
+            known_headers=known_headers,
+            known_footers=known_footers,
+            mode=conv_mode,
+        )
+        pages.append(built_page)
+    return pages
+
+
 def pdf_to_document_ir(
     source: Union[str, pathlib.Path, bytes, bytearray, memoryview, ByteReader, DocumentIR],
     password: str = "",
     mode: Union[ConversionMode, str] = ConversionMode.FLOW,
+    jobs: int = 1,
 ) -> DocumentIR:
     """Parse a PDF document source into a fully validated DocumentIR hierarchy.
 
@@ -258,6 +467,8 @@ def pdf_to_document_ir(
         source: File path, Path, raw bytes, ByteReader, or existing DocumentIR.
         password: Optional decryption password for encrypted PDFs.
         mode: Layout conversion mode (ConversionMode.FLOW or ConversionMode.CANVAS).
+        jobs: Number of worker processes (1 = sequential, 0 = auto CPU count).
+            Parallel processing activates when jobs > 1 and page_count > 20.
 
     Returns:
         DocumentIR: Validated intermediate representation of the document.
@@ -265,14 +476,19 @@ def pdf_to_document_ir(
     Raises:
         PDFSyntaxError: If the PDF structure is corrupted or contains no pages.
         PDFPasswordRequiredError: If the document is password-protected and an incorrect or empty password was given.
+        ValueError: If jobs is negative.
     """
+    effective_jobs = _resolve_jobs(jobs)
     if isinstance(source, DocumentIR):
         return source
 
     conv_mode = _resolve_conversion_mode(mode)
     reader: ByteReader
+    source_path_str: Optional[str] = None
     if isinstance(source, (str, pathlib.Path)):
-        raw_bytes = pathlib.Path(source).read_bytes()
+        resolved_path = pathlib.Path(source)
+        source_path_str = str(resolved_path.resolve())
+        raw_bytes = resolved_path.read_bytes()
         reader = ByteReader(raw_bytes)
     elif isinstance(source, ByteReader):
         reader = source
@@ -287,51 +503,33 @@ def pdf_to_document_ir(
         raise PDFSyntaxError("PDF contains no valid pages")
 
     ir_builder = DocumentIRBuilder(resolver=doc.resolver)
-    pages: List[DocumentPage] = []
+    pages: Optional[List[DocumentPage]] = None
 
-    interpreted_pages: List[Tuple[InterpreterOutput, float, float]] = []
-    pages_lines: List[List[Any]] = []
+    if effective_jobs > 1 and doc.page_count > PARALLEL_PAGE_THRESHOLD:
+        worker_count = min(effective_jobs, doc.page_count)
+        worker_source: Union[str, bytes]
+        if source_path_str is not None:
+            worker_source = source_path_str
+        elif isinstance(source, ByteReader):
+            worker_source = source.to_bytes()
+        elif isinstance(source, (bytes, bytearray, memoryview)):
+            worker_source = bytes(source)
+        else:
+            worker_source = reader.to_bytes()
 
-    for page_idx in range(doc.page_count):
-        page_dict = doc.get_page(page_idx)
-        x0, y0, x1, y1 = doc.get_page_box(page_dict)
-        page_w = max(1.0, abs(x1 - x0))
-        page_h = max(1.0, abs(y1 - y0))
+        try:
+            pages = _process_pages_parallel(
+                worker_source=worker_source,
+                password=password,
+                page_count=doc.page_count,
+                conv_mode=conv_mode,
+                worker_count=worker_count,
+            )
+        except (PermissionError, OSError):
+            pages = None
 
-        # Resolve resources dictionary
-        raw_res = page_dict.get("Resources")
-        if isinstance(raw_res, PDFIndirectRef):
-            raw_res = doc.resolver.dereference(raw_res)
-        page_res = raw_res if isinstance(raw_res, PDFDict) else PDFDict()
-
-        # Decompress / decrypt content streams
-        content_bytes = doc.get_page_content_bytes(page_dict)
-
-        # Interpret content streams
-        interpreter = ContentInterpreter(resources=page_res, resolver=doc.resolver)
-        output = interpreter.interpret(content_bytes)
-        interpreted_pages.append((output, page_w, page_h))
-
-        words = cluster_characters_to_words(output.text_elements, page_height=page_h)
-        lines = cluster_words_to_lines(words)
-        pages_lines.append(lines)
-
-    known_headers: Set[str] = set()
-    known_footers: Set[str] = set()
-    if len(pages_lines) > 1:
-        known_headers, known_footers = detect_repeating_headers_footers(pages_lines)
-
-    for page_idx, (output, page_w, page_h) in enumerate(interpreted_pages):
-        built_page = ir_builder.build_page(
-            output=output,
-            page_width=page_w,
-            page_height=page_h,
-            page_number=page_idx + 1,
-            known_headers=known_headers,
-            known_footers=known_footers,
-            mode=conv_mode,
-        )
-        pages.append(built_page)
+    if pages is None:
+        pages = _process_pages_sequential(doc, ir_builder, conv_mode)
 
     metadata = doc.get_metadata()
     return ir_builder.build_document(pages, metadata=metadata)
@@ -347,6 +545,7 @@ def convert(
     table_index: Optional[int] = None,
     export_tables_only: bool = False,
     source_format: Optional[str] = None,
+    jobs: int = 1,
 ) -> bytes:
     """Convert a supported document source into a target document format.
 
@@ -362,16 +561,18 @@ def convert(
         table_index: Optional 0-based index to export only a specific table.
         export_tables_only: When True, export only detected tables and fail if no tables exist.
         source_format: Optional explicit source format override (auto-detected by default).
+        jobs: Number of parallel worker processes for PDFs over 20 pages (0 = auto CPU count).
 
     Returns:
         bytes: Converted document binary payload.
 
     Raises:
         UnsupportedFormatError: If the requested source or target format is not supported.
-        ValueError: If mode is not 'flow' or 'canvas'.
+        ValueError: If mode is not 'flow' or 'canvas', or if jobs is negative.
         AnyConvertError: If parsing, layout, or serialization fails.
     """
     conv_mode = _resolve_conversion_mode(mode)
+    effective_jobs = _resolve_jobs(jobs)
     img_dir, img_prefix = _resolve_image_extraction(extract_images, output_path)
     out_path = pathlib.Path(output_path) if output_path is not None else None
 
@@ -383,6 +584,7 @@ def convert(
         image_link_prefix=img_prefix,
         table_index=table_index,
         export_tables_only=export_tables_only,
+        jobs=effective_jobs,
     )
     result_bytes = get_default_registry().convert(
         source=input_path,
@@ -407,6 +609,7 @@ def convert_bytes(
     table_index: Optional[int] = None,
     export_tables_only: bool = False,
     source_format: Optional[str] = None,
+    jobs: int = 1,
 ) -> bytes:
     """Convert raw in-memory document bytes into target format bytes.
 
@@ -420,6 +623,7 @@ def convert_bytes(
         table_index: Optional 0-based index to export only a specific table.
         export_tables_only: When True, export only detected tables and fail if no tables exist.
         source_format: Optional explicit source format override (auto-detected by default).
+        jobs: Number of parallel worker processes for PDFs over 20 pages (0 = auto CPU count).
 
     Returns:
         bytes: Converted document binary payload.
@@ -434,6 +638,7 @@ def convert_bytes(
         table_index=table_index,
         export_tables_only=export_tables_only,
         source_format=source_format,
+        jobs=jobs,
     )
 
 
@@ -450,6 +655,7 @@ def list_converters(
 
 __all__ = [
     "SUPPORTED_FORMATS",
+    "PARALLEL_PAGE_THRESHOLD",
     "ConversionMode",
     "ConverterRegistry",
     "ConverterRoute",

@@ -36,6 +36,7 @@ class ConversionOptions:
     image_link_prefix: Optional[str] = None
     table_index: Optional[int] = None
     export_tables_only: bool = False
+    jobs: int = 1
     extra: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -520,6 +521,7 @@ def _read_pdf_to_ir(source: SourceInput, options: ConversionOptions) -> Document
         _narrow_single_source(source),
         password=options.password,
         mode=options.mode,
+        jobs=options.jobs,
     )
 
 
