@@ -282,14 +282,22 @@ PDFObject = Union[
 class PDFParser:
     """Recursive-descent parser for PDF objects."""
 
-    __slots__ = ("_lexer",)
+    __slots__ = ("_lexer", "_lenient")
 
-    def __init__(self, lexer: PDFLexer | ByteReader | bytes | bytearray | memoryview) -> None:
+    def __init__(
+        self,
+        lexer: PDFLexer | ByteReader | bytes | bytearray | memoryview,
+        *,
+        lenient: Optional[bool] = None,
+    ) -> None:
         """Initialize parser with lexer or byte source."""
         if isinstance(lexer, PDFLexer):
             self._lexer: PDFLexer = lexer
+            self._lenient: bool = lexer.lenient if lenient is None else lenient
         else:
-            self._lexer = PDFLexer(lexer)
+            eff_lenient = True if lenient is None else lenient
+            self._lexer = PDFLexer(lexer, lenient=eff_lenient)
+            self._lenient = eff_lenient
 
     @property
     def lexer(self) -> PDFLexer:
@@ -353,6 +361,15 @@ class PDFParser:
             self._lexer.next_token()
             return str(tok.value)
 
+        # 11. Tolerate stray closing delimiters and brace tokens in lenient mode
+        if tok.type == TokenType.DELIMITER:
+            if tok.value in ("{", "}"):
+                self._lexer.next_token()
+                return str(tok.value)
+            if self._lenient and tok.value in ("]", ">>", ">", ")"):
+                self._lexer.next_token()
+                return self.parse_object()
+
         raise PDFSyntaxError(
             f"Unexpected token {tok} at offset {tok.offset}",
             offset=tok.offset,
@@ -367,12 +384,22 @@ class PDFParser:
         while True:
             tok = self._lexer.peek_token()
             if tok.type == TokenType.EOF:
+                if self._lenient:
+                    break
                 raise PDFSyntaxError(
                     f"Unterminated array starting at offset {start_tok.offset}",
                     offset=start_tok.offset,
                 )
             if tok.type == TokenType.DELIMITER and tok.value == "]":
                 self._lexer.next_token()  # Consume ']'
+                break
+            if self._lenient and (
+                (tok.type == TokenType.DELIMITER and tok.value in (">>", ">"))
+                or (
+                    tok.type == TokenType.KEYWORD
+                    and tok.value in ("endobj", "stream", "endstream")
+                )
+            ):
                 break
 
             obj = self.parse_object()
@@ -390,6 +417,8 @@ class PDFParser:
         while True:
             tok = self._lexer.peek_token()
             if tok.type == TokenType.EOF:
+                if self._lenient:
+                    break
                 raise PDFSyntaxError(
                     f"Unterminated dictionary starting at offset {start_tok.offset}",
                     offset=start_tok.offset,
@@ -397,9 +426,23 @@ class PDFParser:
             if tok.type == TokenType.DELIMITER and tok.value == ">>":
                 self._lexer.next_token()  # Consume '>>'
                 break
+            if self._lenient:
+                if tok.type == TokenType.DELIMITER and tok.value == ">":
+                    self._lexer.next_token()  # Tolerate single '>' closing dict
+                    break
+                if (
+                    tok.type == TokenType.DELIMITER and tok.value == "]"
+                ) or (
+                    tok.type == TokenType.KEYWORD
+                    and tok.value in ("endobj", "stream", "endstream")
+                ):
+                    break
 
             # Dictionary keys must be Names
             if tok.type != TokenType.NAME:
+                if self._lenient:
+                    self._lexer.next_token()  # Skip malformed non-Name key token
+                    continue
                 raise PDFSyntaxError(
                     f"Expected Name token for dictionary key at offset {tok.offset}, got {tok}",
                     offset=tok.offset,
@@ -408,8 +451,27 @@ class PDFParser:
             key_tok = self._lexer.next_token()
             key = key_tok.value
 
+            if self._lenient:
+                val_tok = self._lexer.peek_token()
+                if (
+                    val_tok.type == TokenType.EOF
+                    or (
+                        val_tok.type == TokenType.DELIMITER
+                        and val_tok.value in (">>", ">", "]")
+                    )
+                    or (
+                        val_tok.type == TokenType.KEYWORD
+                        and val_tok.value in ("endobj", "stream", "endstream")
+                    )
+                ):
+                    d[key] = PDFNull()
+                    break
+
             val = self.parse_object()
             if val is None:
+                if self._lenient:
+                    d[key] = PDFNull()
+                    break
                 raise PDFSyntaxError(
                     f"Missing value for dictionary key /{key} at offset {key_tok.offset}",
                     offset=key_tok.offset,
@@ -450,6 +512,15 @@ class PDFParser:
     def _parse_indirect_object_body(self, obj_id: int, generation: int) -> PDFIndirectObject:
         """Parse the payload of an indirect object definition X Y obj ... endobj."""
         inner_obj = self.parse_object()
+
+        # Consume stray trailing closing delimiters before stream/endobj in lenient mode
+        if self._lenient:
+            while True:
+                nxt = self._lexer.peek_token()
+                if nxt.type == TokenType.DELIMITER and nxt.value in (">>", ">", "]", ")"):
+                    self._lexer.next_token()
+                else:
+                    break
 
         # Check if this object is a stream: dict followed by keyword 'stream'
         if isinstance(inner_obj, PDFDict):

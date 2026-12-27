@@ -596,10 +596,17 @@ class XRefResolver:
 
             self._reader.seek(obj_start)
             try:
-                parsed = PDFParser(self._reader).parse_object()
+                parsed = PDFParser(self._reader, lenient=False).parse_object()
             except (PDFSyntaxError, EOFError, ValueError):
-                pos = m.end()
-                continue
+                if self._reader.find(b"endobj", start=m.end()) == -1:
+                    pos = m.end()
+                    continue
+                self._reader.seek(obj_start)
+                try:
+                    parsed = PDFParser(self._reader, lenient=True).parse_object()
+                except (PDFSyntaxError, EOFError, ValueError):
+                    pos = m.end()
+                    continue
 
             if not isinstance(parsed, PDFIndirectObject) or parsed.obj_id != obj_id:
                 pos = m.end()

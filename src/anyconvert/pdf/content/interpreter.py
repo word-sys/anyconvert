@@ -159,7 +159,7 @@ class ContentInterpreter:
         else:
             raw_bytes = stream_data
 
-        lexer = PDFLexer(raw_bytes)
+        lexer = PDFLexer(raw_bytes, lenient=True)
         stack: List[Any] = []
 
         while True:
