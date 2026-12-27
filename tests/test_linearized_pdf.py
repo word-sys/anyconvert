@@ -422,7 +422,8 @@ def test_linearized_dict_detection_and_primary_hint_stream_before_page0() -> Non
             assert entry.shared_object_indices == (0,)
             assert entry.shared_object_numerators == (8,)
             # Verify adjusted byte offset points directly at the page object header
-            assert pdf[entry.byte_offset : entry.byte_offset + 6].endswith(b"0 obj\n")
+            expected_hdr = f"{6 + i * 2} 0 obj\n".encode("ascii")
+            assert pdf[entry.byte_offset : entry.byte_offset + len(expected_hdr)] == expected_hdr
 
         assert isinstance(hint.shared_header, SharedObjectHintHeader)
         assert hint.shared_header.first_shared_obj_id == 4

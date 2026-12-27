@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from anyconvert.common.color import Color
 from anyconvert.common.geometry import BoundingBox, Matrix3x3, Point
+from anyconvert.exceptions import PDFSyntaxError
 from anyconvert.pdf.filters import decode_stream
 from anyconvert.pdf.graphics.path import VectorPath
 from anyconvert.pdf.graphics.state import GraphicsState, GraphicsStateStack, TextState
@@ -162,7 +163,10 @@ class ContentInterpreter:
         stack: List[Any] = []
 
         while True:
-            token = lexer.next_token()
+            try:
+                token = lexer.next_token()
+            except PDFSyntaxError:
+                break
             if token.type == TokenType.EOF:
                 break
 
@@ -175,7 +179,10 @@ class ContentInterpreter:
             ):
                 stack.append(token.value)
             elif token.type == TokenType.DELIMITER and token.value == "[":
-                arr = self._read_array(lexer)
+                try:
+                    arr = self._read_array(lexer)
+                except PDFSyntaxError:
+                    break
                 stack.append(arr)
             elif token.type == TokenType.KEYWORD:
                 op = str(token.value)
@@ -186,7 +193,10 @@ class ContentInterpreter:
         """Read array contents until closing bracket ']'."""
         arr: List[Any] = []
         while True:
-            tok = lexer.next_token()
+            try:
+                tok = lexer.next_token()
+            except PDFSyntaxError:
+                break
             if tok.type == TokenType.EOF:
                 break
             if tok.type == TokenType.DELIMITER and tok.value == "]":

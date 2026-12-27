@@ -208,6 +208,7 @@ class PDFStream:
         resolver: Any = None,
         decrypt_fn: Optional[Callable[[bytes], bytes]] = None,
         cache: bool = False,
+        lenient: bool = True,
     ) -> bytes:
         """Lazily decrypt and decompress this stream payload on demand.
 
@@ -236,7 +237,7 @@ class PDFStream:
 
         from anyconvert.pdf.filters import decode_stream
 
-        decoded = decode_stream(raw, filter_val, parms_val)
+        decoded = decode_stream(raw, filter_val, parms_val, lenient=lenient)
         self._decode_count += 1
         if cache:
             self._decoded_cache = decoded

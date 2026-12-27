@@ -16,7 +16,12 @@ from typing import Any, List, Optional, Union
 from anyconvert.exceptions import PDFUnsupportedFilterError
 from anyconvert.pdf.filters.ascii import ascii_85_decode, ascii_hex_decode
 from anyconvert.pdf.filters.ccitt import ccitt_decode
-from anyconvert.pdf.filters.flate import apply_predictor_reversal, flate_decode
+from anyconvert.pdf.filters.flate import (
+    FlateRecoveryResult,
+    apply_predictor_reversal,
+    flate_decode,
+    flate_decode_with_info,
+)
 from anyconvert.pdf.filters.jbig2 import jbig2_decode
 from anyconvert.pdf.filters.jpx import is_jpx_stream, jpx_decode
 from anyconvert.pdf.filters.lzw import lzw_decode
@@ -68,6 +73,8 @@ def decode_stream(
     data: bytes,
     filter_spec: Any,
     params_spec: Any = None,
+    *,
+    lenient: bool = True,
 ) -> bytes:
     """Decompress a stream according to its /Filter and /DecodeParms specifications.
 
@@ -121,7 +128,7 @@ def decode_stream(
             f_clean = _FILTER_MAP.get(clean_str)
 
         if f_clean == "FlateDecode":
-            current_data = flate_decode(current_data, params=p_dict)
+            current_data = flate_decode(current_data, params=p_dict, lenient=lenient)
         elif f_clean == "LZWDecode":
             early_change = 1
             if p_dict is not None:
@@ -163,7 +170,9 @@ __all__ = [
     "ascii_85_decode",
     "run_length_decode",
     "lzw_decode",
+    "FlateRecoveryResult",
     "flate_decode",
+    "flate_decode_with_info",
     "ccitt_decode",
     "jbig2_decode",
     "jpx_decode",
