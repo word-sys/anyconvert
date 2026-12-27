@@ -93,6 +93,9 @@ class TextState:
         )
 
 
+MAX_GRAPHICS_STATE_DEPTH: int = 256
+
+
 class GraphicsStateStack:
     """Manages the graphics state stack via 'q' (push) and 'Q' (pop) operators."""
 
@@ -107,8 +110,9 @@ class GraphicsStateStack:
         return self._stack[-1]
 
     def push(self) -> None:
-        """Push a copy of the current graphics state ('q')."""
-        self._stack.append(self.current.copy())
+        """Push a copy of the current graphics state ('q'), bounded to prevent DoS."""
+        if len(self._stack) < MAX_GRAPHICS_STATE_DEPTH:
+            self._stack.append(self.current.copy())
 
     def pop(self) -> GraphicsState:
         """Restore the previous graphics state ('Q').

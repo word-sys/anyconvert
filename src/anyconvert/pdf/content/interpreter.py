@@ -86,6 +86,10 @@ class InterpreterOutput:
     image_elements: List[ImageElement] = field(default_factory=list)
 
 
+MAX_FORM_XOBJECT_DEPTH: int = 32
+MAX_CONTENT_ARRAY_DEPTH: int = 64
+
+
 class ContentInterpreter:
     """Evaluates PDF page content streams and extracts text, paths, and images."""
 
@@ -99,12 +103,17 @@ class ContentInterpreter:
         "_text_elements",
         "_vector_elements",
         "_image_elements",
+        "_form_depth",
+        "_active_forms",
     )
 
     def __init__(
         self,
         resources: Optional[PDFDict] = None,
         resolver: Optional[XRefResolver] = None,
+        *,
+        _form_depth: int = 0,
+        _active_forms: frozenset[int] = frozenset(),
     ) -> None:
         """Initialize ContentInterpreter.
 
@@ -121,6 +130,8 @@ class ContentInterpreter:
         self._text_elements: List[TextElement] = []
         self._vector_elements: List[VectorElement] = []
         self._image_elements: List[ImageElement] = []
+        self._form_depth: int = _form_depth
+        self._active_forms: frozenset[int] = _active_forms
 
     def _dereference(self, obj: Any) -> Any:
         """Dereference indirect object if resolver is provided."""
@@ -189,9 +200,11 @@ class ContentInterpreter:
                 self._dispatch_operator(op, stack)
                 stack.clear()
 
-    def _read_array(self, lexer: PDFLexer) -> List[Any]:
+    def _read_array(self, lexer: PDFLexer, depth: int = 0) -> List[Any]:
         """Read array contents until closing bracket ']'."""
         arr: List[Any] = []
+        if depth >= MAX_CONTENT_ARRAY_DEPTH:
+            return arr
         while True:
             try:
                 tok = lexer.next_token()
@@ -210,7 +223,7 @@ class ContentInterpreter:
             ):
                 arr.append(tok.value)
             elif tok.type == TokenType.DELIMITER and tok.value == "[":
-                arr.append(self._read_array(lexer))
+                arr.append(self._read_array(lexer, depth + 1))
         return arr
 
     def _dispatch_operator(self, op: str, stack: List[Any]) -> None:
@@ -810,7 +823,11 @@ class ContentInterpreter:
                 )
             )
         elif st_name == "Form":
-            # Nested Form XObject
+            # Nested Form XObject with recursion depth and cycle guards
+            form_key = xobj_ref.obj_id if isinstance(xobj_ref, PDFIndirectRef) else id(xobj)
+            if self._form_depth >= MAX_FORM_XOBJECT_DEPTH or form_key in self._active_forms:
+                return
+
             self._state_stack.push()
             if "Matrix" in xobj.dict:
                 mat_ref = self._dereference(xobj.dict["Matrix"])
@@ -824,7 +841,12 @@ class ContentInterpreter:
             form_res = self._dereference(xobj.dict.get("Resources", self._resources))
             res_dict = form_res if isinstance(form_res, PDFDict) else self._resources
 
-            sub_interp = ContentInterpreter(resources=res_dict, resolver=self._resolver)
+            sub_interp = ContentInterpreter(
+                resources=res_dict,
+                resolver=self._resolver,
+                _form_depth=self._form_depth + 1,
+                _active_forms=self._active_forms | {form_key},
+            )
             sub_interp._state_stack.current.ctm = self._state_stack.current.ctm
             try:
                 form_bytes = xobj.decode(resolver=self._resolver, cache=False)

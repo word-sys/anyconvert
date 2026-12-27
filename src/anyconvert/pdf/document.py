@@ -37,6 +37,10 @@ from anyconvert.pdf.parser import (
 from anyconvert.pdf.xref import XRefResolver
 
 
+MAX_PAGE_TREE_DEPTH: int = 64
+MAX_TRUSTED_PAGE_COUNT: int = 100_000
+
+
 _HINT_TABLE_KEYS: Tuple[str, ...] = ("S", "T", "O", "A", "E", "V", "I", "C", "L", "R", "B")
 
 
@@ -798,7 +802,7 @@ class PDFDocument:
 
         pages_root = self._get_pages_root()
         raw_count = self._resolver.dereference(pages_root.get("Count"))
-        if isinstance(raw_count, int) and raw_count >= 0:
+        if isinstance(raw_count, int) and 0 <= raw_count <= MAX_TRUSTED_PAGE_COUNT:
             self._page_count_cache = raw_count
             return raw_count
 
@@ -829,8 +833,11 @@ class PDFDocument:
         inherited: Dict[str, Any],
         out_leaves: List[PDFDict],
         visited: Optional[Set[int]] = None,
+        depth: int = 0,
     ) -> None:
         """Recursively collect leaf Page dictionaries, propagating inherited attributes."""
+        if depth > MAX_PAGE_TREE_DEPTH:
+            return
         seen = visited if visited is not None else set()
         curr_inherited = dict(inherited)
         for attr in ("MediaBox", "CropBox", "Resources", "Rotate"):
@@ -850,7 +857,7 @@ class PDFDocument:
                     seen.add(kid_ref.obj_id)
                 kid_obj = self._resolver.dereference(kid_ref)
                 if isinstance(kid_obj, PDFDict):
-                    self._collect_pages(kid_obj, curr_inherited, out_leaves, seen)
+                    self._collect_pages(kid_obj, curr_inherited, out_leaves, seen, depth + 1)
 
     @staticmethod
     def _is_leaf_page(node: PDFDict) -> bool:
@@ -999,7 +1006,10 @@ class PDFDocument:
         stop = total if end is None else min(total, max(0, end))
         begin = max(0, start)
         for idx in range(begin, stop):
-            yield idx, self.get_page(idx)
+            try:
+                yield idx, self.get_page(idx)
+            except IndexError:
+                break
 
     def get_page_box(
         self, page_dict: PDFDict, box_name: str = "MediaBox"

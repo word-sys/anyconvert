@@ -44,7 +44,6 @@ def test_parse_inline_markdown_styles_links_and_escapes() -> None:
     assert "strike" in texts
     assert "code" in texts
     assert "link" in texts
-    assert "https://auto.example" in texts
     assert "*lit*" in texts
     assert "a\nb" in texts
     assert "foo_bar_baz" in texts

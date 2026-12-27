@@ -17,7 +17,7 @@ from collections import OrderedDict
 import re
 import zlib
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 from anyconvert.common.reader import ByteReader
 from anyconvert.exceptions import PDFObjectError, PDFSyntaxError
@@ -272,6 +272,7 @@ class XRefResolver:
         "_object_evictions",
         "_max_cache_objects",
         "_max_cache_bytes",
+        "_resolving_obj_stms",
     )
 
     def __init__(
@@ -316,6 +317,7 @@ class XRefResolver:
         self._object_hits: int = 0
         self._object_misses: int = 0
         self._object_evictions: int = 0
+        self._resolving_obj_stms: Set[int] = set()
 
     @property
     def reader(self) -> ByteReader:
@@ -533,7 +535,7 @@ class XRefResolver:
                 raise PDFSyntaxError("Cross-reference table contains no live object entries")
 
             return table
-        except (PDFSyntaxError, PDFObjectError, EOFError, ValueError, zlib.error):
+        except (PDFSyntaxError, PDFObjectError, EOFError, ValueError, TypeError, zlib.error):
             return self.reconstruct_xref_table()
 
     def repair_xref_table(self) -> XRefTable:
@@ -910,9 +912,15 @@ class XRefResolver:
         if not isinstance(w_array, (list, PDFArray)) or len(w_array) < 3:
             raise PDFSyntaxError("XRef stream missing or invalid /W array", offset=offset)
 
-        w0 = int(w_array[0])
-        w1 = int(w_array[1])
-        w2 = int(w_array[2])
+        try:
+            w0 = int(w_array[0])
+            w1 = int(w_array[1])
+            w2 = int(w_array[2])
+        except (TypeError, ValueError) as err:
+            raise PDFSyntaxError(
+                f"XRef stream /W array contains non-integer values at offset {offset}",
+                offset=offset,
+            ) from err
         entry_size = w0 + w1 + w2
         if w0 < 0 or w1 < 0 or w2 < 0 or entry_size <= 0:
             raise PDFSyntaxError(
@@ -927,7 +935,16 @@ class XRefResolver:
         if isinstance(index_array, (list, PDFArray)):
             for i in range(0, len(index_array), 2):
                 if i + 1 < len(index_array):
-                    ranges.append((int(index_array[i]), int(index_array[i + 1])))
+                    try:
+                        r_start = int(index_array[i])
+                        r_count = int(index_array[i + 1])
+                    except (TypeError, ValueError) as err:
+                        raise PDFSyntaxError(
+                            f"XRef stream /Index array contains non-integer values at offset {offset}",
+                            offset=offset,
+                        ) from err
+                    if r_count > 0:
+                        ranges.append((r_start, r_count))
         else:
             # Default is [0, Size]
             size_val = sdict.get("Size")
@@ -1081,7 +1098,7 @@ class XRefResolver:
                 obj_id=obj_id,
             )
 
-        obj = parsed.value
+        obj = cast(PDFObject, parsed.value)
         self._cache_put_object(obj_id, obj)
         return obj
 
@@ -1089,9 +1106,20 @@ class XRefResolver:
         self, obj_stm_id: int, target_obj_id: int, index_in_stm: int
     ) -> PDFObject:
         """Lazily resolve a single object stored inside a compressed /Type /ObjStm stream."""
+        if obj_stm_id in self._resolving_obj_stms or obj_stm_id == target_obj_id:
+            raise PDFObjectError(
+                f"Circular /ObjStm reference detected for object {obj_stm_id}",
+                obj_id=obj_stm_id,
+            )
+
         index_entry = self._cache_get_obj_stm(obj_stm_id)
         if index_entry is None:
-            stm_obj = self.resolve_object(obj_stm_id)
+            self._resolving_obj_stms.add(obj_stm_id)
+            try:
+                stm_obj = self.resolve_object(obj_stm_id)
+            finally:
+                self._resolving_obj_stms.discard(obj_stm_id)
+
             if not isinstance(stm_obj, PDFStream):
                 raise PDFObjectError(
                     f"Object {obj_stm_id} expected to be /ObjStm stream, got {type(stm_obj).__name__}",
@@ -1102,9 +1130,14 @@ class XRefResolver:
             num_objects = sdict.get("N")
             first_offset = sdict.get("First")
 
-            if not isinstance(num_objects, int) or not isinstance(first_offset, int):
+            if (
+                not isinstance(num_objects, int)
+                or not isinstance(first_offset, int)
+                or num_objects < 0
+                or first_offset < 0
+            ):
                 raise PDFObjectError(
-                    f"/ObjStm {obj_stm_id} missing /N or /First parameters",
+                    f"/ObjStm {obj_stm_id} missing or invalid /N or /First parameters",
                     obj_id=obj_stm_id,
                 )
 
@@ -1116,7 +1149,8 @@ class XRefResolver:
             lexer = PDFLexer(header_reader)
 
             entries: List[Tuple[int, int]] = []
-            for _ in range(num_objects):
+            max_pairs = min(num_objects, len(uncompressed_view) // 2 + 1)
+            for _ in range(max_pairs):
                 tok_id = lexer.next_token()
                 tok_off = lexer.next_token()
                 if tok_id.type != TokenType.NUMBER or tok_off.type != TokenType.NUMBER:
@@ -1146,6 +1180,12 @@ class XRefResolver:
             )
 
         abs_start, abs_end = span
+        if not (0 <= abs_start <= abs_end <= len(uncompressed_view)):
+            raise PDFObjectError(
+                f"Invalid /ObjStm {obj_stm_id} slice [{abs_start}:{abs_end}] for object {target_obj_id}",
+                obj_id=target_obj_id,
+            )
+
         # Demand-driven: parse ONLY the requested object from the zero-copy slice
         obj_reader = ByteReader(uncompressed_view[abs_start:abs_end])
         parser = PDFParser(obj_reader)
@@ -1158,7 +1198,15 @@ class XRefResolver:
         return obj_val
 
     def dereference(self, obj: Any) -> Any:
-        """Resolve PDFIndirectRef recursively to its concrete underlying value."""
-        if isinstance(obj, PDFIndirectRef):
-            return self.dereference(self.resolve_object(obj.obj_id))
-        return obj
+        """Resolve PDFIndirectRef iteratively to its concrete underlying value."""
+        curr: Any = obj
+        seen: Set[int] = set()
+        while isinstance(curr, PDFIndirectRef):
+            if curr.obj_id in seen:
+                raise PDFObjectError(
+                    f"Circular indirect reference cycle detected at object {curr.obj_id}",
+                    obj_id=curr.obj_id,
+                )
+            seen.add(curr.obj_id)
+            curr = self.resolve_object(curr.obj_id)
+        return curr

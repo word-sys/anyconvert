@@ -17,7 +17,7 @@ from anyconvert.ir.model import TextRun
 
 _SUBSET_PREFIX_RE = re.compile(r"^[A-Za-z0-9]{6}\+")
 _STYLE_SUFFIX_RE = re.compile(
-    r"[-,\s]+(Regular|Bold|Italic|Oblique|BoldItalic|BoldOblique|Book|Medium|Light|Semibold|Black|Heavy|MT|PS)+$",
+    r"[-,\s]+(Regular|Bold|Italic|Oblique|Book|Medium|Light|Semibold|Black|Heavy|MT|PS)+$",
     flags=re.IGNORECASE,
 )
 

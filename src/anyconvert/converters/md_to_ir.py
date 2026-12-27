@@ -79,7 +79,7 @@ _TABLE_DELIM_CELL_RE = re.compile(r"^:?-{1,}:?$")
 _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 _DATA_URI_RE = re.compile(r"^data:image/[^;,]+;base64,(?P<data>.+)$", re.IGNORECASE | re.DOTALL)
 _AUTOLINK_RE = re.compile(r"<((?:https?://|mailto:)[^>\s]+)>")
-_LINK_RE = re.compile(r"""\[(?P<label>(?:\\.|[^\]])+)\]\((?P<url><[^>]+>|[^)\s]+)(?:[ \t]+["'][^"']*["'])?\)""")
+_LINK_RE = re.compile(r"""\[(?P<label>(?:\\.|[^\]\\])+)\]\((?P<url><[^>]+>|[^)\s]+)(?:[ \t]+["'][^"']*["'])?\)""")
 _ESCAPABLE_CHARS = frozenset("\\`*_{}[]()#+-.!|~<>")
 
 _FRONTMATTER_KEY_MAP: Dict[str, str] = {
