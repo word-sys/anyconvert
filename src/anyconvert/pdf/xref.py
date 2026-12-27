@@ -11,6 +11,7 @@ Implements complete cross-reference resolution adhering to PDF 32000-1 §7.5:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import io
 import zlib
 from dataclasses import dataclass
@@ -22,13 +23,55 @@ from anyconvert.pdf.lexer import PDFLexer, TokenType
 from anyconvert.pdf.parser import (
     PDFArray,
     PDFDict,
+    PDFHexString,
     PDFIndirectObject,
     PDFIndirectRef,
     PDFName,
     PDFObject,
     PDFParser,
     PDFStream,
+    PDFString,
 )
+
+DEFAULT_OBJECT_CACHE_MAX_ENTRIES: int = 2048
+DEFAULT_OBJECT_CACHE_MAX_BYTES: int = 32 * 1024 * 1024
+DEFAULT_OBJ_STM_CACHE_MAX_ENTRIES: int = 16
+DEFAULT_OBJ_STM_CACHE_MAX_BYTES: int = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True, slots=True)
+class CacheStats:
+    """Telemetry snapshot for XRefResolver bounded LRU caches."""
+
+    object_count: int
+    object_bytes: int
+    object_hits: int
+    object_misses: int
+    object_evictions: int
+    obj_stm_count: int
+    obj_stm_bytes: int
+    obj_stm_hits: int
+    obj_stm_misses: int
+    obj_stm_evictions: int
+
+
+def _estimate_object_bytes(obj: PDFObject) -> int:
+    """Fast shallow memory estimate in bytes for LRU cache budgeting."""
+    if isinstance(obj, PDFStream):
+        decoded_sz = len(obj._decoded_cache) if obj._decoded_cache is not None else 0
+        return 256 + decoded_sz + len(obj.dict) * 96
+    if isinstance(obj, PDFDict):
+        return 128 + len(obj) * 96
+    if isinstance(obj, PDFArray):
+        return 64 + len(obj) * 48
+    if isinstance(obj, (PDFString, PDFHexString)):
+        val_sz = len(obj.value) if isinstance(obj.value, bytes) else 64
+        return 64 + val_sz
+    if isinstance(obj, PDFName):
+        return 64 + len(obj.name)
+    if isinstance(obj, (str, bytes)):
+        return 64 + len(obj)
+    return 64
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,27 +192,208 @@ def reverse_png_predictor(data: bytes, columns: int, bpp: int = 1) -> bytes:
 
 
 class XRefResolver:
-    """Resolves cross-reference tables, xref streams, and compressed object streams."""
+    """Resolves cross-reference tables, xref streams, and compressed object streams.
 
-    __slots__ = ("_reader", "_table", "_obj_stm_cache", "_object_cache")
+    Maintains dual-limit (entry count and estimated byte budget) bounded LRU caches
+    for parsed indirect objects and decompressed ``/ObjStm`` offset indices so giant
+    documents stay within predictable memory limits.
+    """
 
-    def __init__(self, reader: ByteReader | bytes | bytearray | memoryview) -> None:
-        """Initialize XRefResolver with byte data source."""
+    __slots__ = (
+        "_reader",
+        "_table",
+        "_obj_stm_cache",
+        "_obj_stm_sizes",
+        "_obj_stm_bytes",
+        "_obj_stm_hits",
+        "_obj_stm_misses",
+        "_obj_stm_evictions",
+        "_max_obj_stm_cache",
+        "_max_obj_stm_bytes",
+        "_object_cache",
+        "_object_sizes",
+        "_object_bytes",
+        "_object_hits",
+        "_object_misses",
+        "_object_evictions",
+        "_max_cache_objects",
+        "_max_cache_bytes",
+    )
+
+    def __init__(
+        self,
+        reader: ByteReader | bytes | bytearray | memoryview,
+        *,
+        max_cache_objects: int = DEFAULT_OBJECT_CACHE_MAX_ENTRIES,
+        max_cache_bytes: int = DEFAULT_OBJECT_CACHE_MAX_BYTES,
+        max_obj_stm_cache: int = DEFAULT_OBJ_STM_CACHE_MAX_ENTRIES,
+        max_obj_stm_bytes: int = DEFAULT_OBJ_STM_CACHE_MAX_BYTES,
+    ) -> None:
+        """Initialize XRefResolver with byte data source and bounded LRU cache limits."""
+        if max_cache_objects < 0:
+            raise ValueError(f"max_cache_objects must be >= 0, got {max_cache_objects}")
+        if max_cache_bytes < 0:
+            raise ValueError(f"max_cache_bytes must be >= 0, got {max_cache_bytes}")
+        if max_obj_stm_cache < 0:
+            raise ValueError(f"max_obj_stm_cache must be >= 0, got {max_obj_stm_cache}")
+        if max_obj_stm_bytes < 0:
+            raise ValueError(f"max_obj_stm_bytes must be >= 0, got {max_obj_stm_bytes}")
+
         self._reader: ByteReader = (
             reader if isinstance(reader, ByteReader) else ByteReader(reader)
         )
         self._table: Optional[XRefTable] = None
+
+        self._max_obj_stm_cache: int = max_obj_stm_cache
+        self._max_obj_stm_bytes: int = max_obj_stm_bytes
         # Lazy /ObjStm index: obj_stm_id -> (decompressed_view, {obj_id: (abs_start, abs_end)})
-        self._obj_stm_cache: Dict[int, Tuple[memoryview, Dict[int, Tuple[int, int]]]] = {}
-        self._object_cache: Dict[int, PDFObject] = {}
+        self._obj_stm_cache: OrderedDict[int, Tuple[memoryview, Dict[int, Tuple[int, int]]]] = OrderedDict()
+        self._obj_stm_sizes: Dict[int, int] = {}
+        self._obj_stm_bytes: int = 0
+        self._obj_stm_hits: int = 0
+        self._obj_stm_misses: int = 0
+        self._obj_stm_evictions: int = 0
+
+        self._max_cache_objects: int = max_cache_objects
+        self._max_cache_bytes: int = max_cache_bytes
+        self._object_cache: OrderedDict[int, PDFObject] = OrderedDict()
+        self._object_sizes: Dict[int, int] = {}
+        self._object_bytes: int = 0
+        self._object_hits: int = 0
+        self._object_misses: int = 0
+        self._object_evictions: int = 0
 
     @property
     def reader(self) -> ByteReader:
         """Underlying byte reader."""
         return self._reader
 
+    @property
+    def cache_stats(self) -> CacheStats:
+        """Return a snapshot of object and /ObjStm LRU cache utilization."""
+        return CacheStats(
+            object_count=len(self._object_cache),
+            object_bytes=self._object_bytes,
+            object_hits=self._object_hits,
+            object_misses=self._object_misses,
+            object_evictions=self._object_evictions,
+            obj_stm_count=len(self._obj_stm_cache),
+            obj_stm_bytes=self._obj_stm_bytes,
+            obj_stm_hits=self._obj_stm_hits,
+            obj_stm_misses=self._obj_stm_misses,
+            obj_stm_evictions=self._obj_stm_evictions,
+        )
+
+    def clear_caches(self) -> None:
+        """Release all cached indirect objects, stream decode caches, and /ObjStm views."""
+        for cached_obj in self._object_cache.values():
+            if isinstance(cached_obj, PDFStream):
+                cached_obj.release_decoded_cache()
+        self._object_cache.clear()
+        self._object_sizes.clear()
+        self._object_bytes = 0
+
+        for view, _ in self._obj_stm_cache.values():
+            try:
+                view.release()
+            except (ValueError, BufferError):
+                pass
+        self._obj_stm_cache.clear()
+        self._obj_stm_sizes.clear()
+        self._obj_stm_bytes = 0
+
+    def _cache_get_object(self, obj_id: int) -> Optional[PDFObject]:
+        obj = self._object_cache.get(obj_id)
+        if obj is not None:
+            self._object_cache.move_to_end(obj_id)
+            self._object_hits += 1
+            return obj
+        self._object_misses += 1
+        return None
+
+    def _cache_put_object(self, obj_id: int, obj: PDFObject) -> None:
+        if self._max_cache_objects == 0 or self._max_cache_bytes == 0:
+            return
+        est = _estimate_object_bytes(obj)
+        if est > self._max_cache_bytes:
+            return
+
+        if obj_id in self._object_cache:
+            old_sz = self._object_sizes.pop(obj_id, 0)
+            self._object_bytes = max(0, self._object_bytes - old_sz)
+            self._object_cache[obj_id] = obj
+            self._object_sizes[obj_id] = est
+            self._object_bytes += est
+            self._object_cache.move_to_end(obj_id)
+            return
+
+        while self._object_cache and (
+            len(self._object_cache) >= self._max_cache_objects
+            or self._object_bytes + est > self._max_cache_bytes
+        ):
+            evict_id, evict_obj = self._object_cache.popitem(last=False)
+            evict_sz = self._object_sizes.pop(evict_id, 0)
+            self._object_bytes = max(0, self._object_bytes - evict_sz)
+            self._object_evictions += 1
+            if isinstance(evict_obj, PDFStream):
+                evict_obj.release_decoded_cache()
+
+        self._object_cache[obj_id] = obj
+        self._object_sizes[obj_id] = est
+        self._object_bytes += est
+
+    def _cache_get_obj_stm(
+        self, obj_stm_id: int
+    ) -> Optional[Tuple[memoryview, Dict[int, Tuple[int, int]]]]:
+        entry = self._obj_stm_cache.get(obj_stm_id)
+        if entry is not None:
+            self._obj_stm_cache.move_to_end(obj_stm_id)
+            self._obj_stm_hits += 1
+            return entry
+        self._obj_stm_misses += 1
+        return None
+
+    def _cache_put_obj_stm(
+        self,
+        obj_stm_id: int,
+        entry: Tuple[memoryview, Dict[int, Tuple[int, int]]],
+    ) -> None:
+        if self._max_obj_stm_cache == 0 or self._max_obj_stm_bytes == 0:
+            return
+        uncompressed_view, offsets_map = entry
+        est = len(uncompressed_view) + len(offsets_map) * 80 + 256
+        if est > self._max_obj_stm_bytes:
+            return
+
+        if obj_stm_id in self._obj_stm_cache:
+            old_sz = self._obj_stm_sizes.pop(obj_stm_id, 0)
+            self._obj_stm_bytes = max(0, self._obj_stm_bytes - old_sz)
+            self._obj_stm_cache[obj_stm_id] = entry
+            self._obj_stm_sizes[obj_stm_id] = est
+            self._obj_stm_bytes += est
+            self._obj_stm_cache.move_to_end(obj_stm_id)
+            return
+
+        while self._obj_stm_cache and (
+            len(self._obj_stm_cache) >= self._max_obj_stm_cache
+            or self._obj_stm_bytes + est > self._max_obj_stm_bytes
+        ):
+            evict_id, (evict_view, _) = self._obj_stm_cache.popitem(last=False)
+            evict_sz = self._obj_stm_sizes.pop(evict_id, 0)
+            self._obj_stm_bytes = max(0, self._obj_stm_bytes - evict_sz)
+            self._obj_stm_evictions += 1
+            try:
+                evict_view.release()
+            except (ValueError, BufferError):
+                pass
+
+        self._obj_stm_cache[obj_stm_id] = entry
+        self._obj_stm_sizes[obj_stm_id] = est
+        self._obj_stm_bytes += est
+
     def close(self) -> None:
-        """Release underlying reader resources."""
+        """Release cached objects, /ObjStm buffers, and underlying reader resources."""
+        self.clear_caches()
         self._reader.close()
 
     @property
@@ -442,8 +666,9 @@ class XRefResolver:
         Raises:
             PDFObjectError: If object ID does not exist in xref table or cannot be read.
         """
-        if obj_id in self._object_cache:
-            return self._object_cache[obj_id]
+        cached = self._cache_get_object(obj_id)
+        if cached is not None:
+            return cached
 
         entry = self.table.get_entry(obj_id)
         if entry is None or entry.is_free:
@@ -456,7 +681,7 @@ class XRefResolver:
             assert entry.obj_stm_id is not None
             assert entry.index_in_stm is not None
             obj = self._resolve_from_obj_stm(entry.obj_stm_id, obj_id, entry.index_in_stm)
-            self._object_cache[obj_id] = obj
+            self._cache_put_object(obj_id, obj)
             return obj
 
         # Case 2: Standard uncompressed object at file offset
@@ -471,14 +696,14 @@ class XRefResolver:
         else:
             obj = parsed
 
-        self._object_cache[obj_id] = obj
+        self._cache_put_object(obj_id, obj)
         return obj
 
     def _resolve_from_obj_stm(
         self, obj_stm_id: int, target_obj_id: int, index_in_stm: int
     ) -> PDFObject:
         """Lazily resolve a single object stored inside a compressed /Type /ObjStm stream."""
-        index_entry = self._obj_stm_cache.get(obj_stm_id)
+        index_entry = self._cache_get_obj_stm(obj_stm_id)
         if index_entry is None:
             stm_obj = self.resolve_object(obj_stm_id)
             if not isinstance(stm_obj, PDFStream):
@@ -524,7 +749,7 @@ class XRefResolver:
                 offsets_map[oid] = (abs_start, abs_end)
 
             index_entry = (uncompressed_view, offsets_map)
-            self._obj_stm_cache[obj_stm_id] = index_entry
+            self._cache_put_obj_stm(obj_stm_id, index_entry)
 
         uncompressed_view, offsets_map = index_entry
         span = offsets_map.get(target_obj_id)

@@ -6,6 +6,7 @@ and hierarchical page tree traversal with attribute inheritance.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import pathlib
 import re
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
@@ -98,6 +99,7 @@ class PDFDocument:
         "_page_count_cache",
         "_page_refs",
         "_page_dicts",
+        "_max_page_cache",
         "_security_handler",
     )
 
@@ -106,6 +108,10 @@ class PDFDocument:
         source: Union[str, pathlib.Path, bytes, bytearray, ByteReader],
         password: str = "",
         auth_key: str = "",
+        *,
+        max_cache_objects: Optional[int] = None,
+        max_cache_bytes: Optional[int] = None,
+        max_page_cache: int = 256,
     ) -> None:
         """Initialize PDFDocument from file path, bytes, or ByteReader.
 
@@ -113,6 +119,9 @@ class PDFDocument:
             source: File path, raw bytes, or ByteReader.
             password: Optional password for encrypted documents.
             auth_key: Optional authentication key for encrypted documents.
+            max_cache_objects: Optional override for XRefResolver object cache entry cap.
+            max_cache_bytes: Optional override for XRefResolver object cache byte budget.
+            max_page_cache: Maximum number of leaf page dicts retained in the LRU page cache.
         """
         reader: ByteReader
         if isinstance(source, (str, pathlib.Path)):
@@ -123,13 +132,20 @@ class PDFDocument:
         else:
             reader = ByteReader(source)
 
-        self._resolver: XRefResolver = XRefResolver(reader)
+        resolver_kwargs: Dict[str, int] = {}
+        if max_cache_objects is not None:
+            resolver_kwargs["max_cache_objects"] = max_cache_objects
+        if max_cache_bytes is not None:
+            resolver_kwargs["max_cache_bytes"] = max_cache_bytes
+
+        self._resolver: XRefResolver = XRefResolver(reader, **resolver_kwargs)
         self._catalog: Optional[PDFDict] = None
         self._info: Optional[PDFDict] = None
         self._pages_root: Optional[PDFDict] = None
         self._page_count_cache: Optional[int] = None
         self._page_refs: Optional[List[PDFDict]] = None
-        self._page_dicts: Dict[int, PDFDict] = {}
+        self._page_dicts: OrderedDict[int, PDFDict] = OrderedDict()
+        self._max_page_cache: int = max(0, max_page_cache)
         self._security_handler: Optional[SecurityHandler] = None
 
         key_val = auth_key if auth_key else password
@@ -153,7 +169,9 @@ class PDFDocument:
         return self._resolver
 
     def close(self) -> None:
-        """Release underlying PDF reader and parser resources."""
+        """Release cached pages, underlying PDF reader, and parser resources."""
+        self._page_dicts.clear()
+        self._page_refs = None
         self._resolver.close()
 
     def __enter__(self) -> PDFDocument:
@@ -370,6 +388,7 @@ class PDFDocument:
 
         cached = self._page_dicts.get(page_index)
         if cached is not None:
+            self._page_dicts.move_to_end(page_index)
             return cached
 
         if self._page_refs is not None:
@@ -387,7 +406,10 @@ class PDFDocument:
 
         lazy_page = self._resolve_page_lazy(page_index)
         if lazy_page is not None:
-            self._page_dicts[page_index] = lazy_page
+            if self._max_page_cache > 0:
+                while len(self._page_dicts) >= self._max_page_cache:
+                    self._page_dicts.popitem(last=False)
+                self._page_dicts[page_index] = lazy_page
             return lazy_page
 
         # Fallback for malformed trees with inaccurate or missing intermediate /Count
