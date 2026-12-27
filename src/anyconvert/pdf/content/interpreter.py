@@ -816,7 +816,11 @@ class ContentInterpreter:
 
             sub_interp = ContentInterpreter(resources=res_dict, resolver=self._resolver)
             sub_interp._state_stack.current.ctm = self._state_stack.current.ctm
-            sub_out = sub_interp.interpret(xobj.get_raw_bytes())
+            try:
+                form_bytes = xobj.decode(resolver=self._resolver, cache=False)
+            except Exception:
+                form_bytes = xobj.get_raw_bytes()
+            sub_out = sub_interp.interpret(form_bytes)
 
             self._text_elements.extend(sub_out.text_elements)
             self._vector_elements.extend(sub_out.vector_elements)

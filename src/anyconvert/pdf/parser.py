@@ -8,8 +8,8 @@ Parses tokenized streams into strictly typed PDF object models:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Union
 
 from anyconvert.common.reader import ByteReader
 from anyconvert.exceptions import PDFSyntaxError
@@ -162,9 +162,12 @@ class PDFDict(Dict[str, Any]):
         return f"PDFDict({{{inner}}})"
 
 
-@dataclass
+@dataclass(slots=True)
 class PDFStream:
     """Represents a PDF stream object containing a dictionary and raw payload.
+
+    Raw compressed bytes are kept as a zero-copy memoryview slice and only
+    decompressed on demand via ``decode()``.
 
     Attributes:
         dict: The stream dictionary containing metadata (Length, Filter, etc.).
@@ -173,10 +176,75 @@ class PDFStream:
 
     dict: PDFDict
     data: memoryview
+    _decoded_cache: Optional[bytes] = field(default=None, init=False, repr=False, compare=False)
+    _decode_count: int = field(default=0, init=False, repr=False, compare=False)
+
+    @property
+    def raw_length(self) -> int:
+        """Length in bytes of the raw (compressed) stream payload."""
+        return len(self.data)
+
+    @property
+    def is_decoded(self) -> bool:
+        """Return True if a decoded payload is currently cached on this stream."""
+        return self._decoded_cache is not None
+
+    @property
+    def decode_count(self) -> int:
+        """Number of times this stream payload has been decompressed."""
+        return self._decode_count
+
+    def get_raw_view(self) -> memoryview:
+        """Return raw stream content as a zero-copy memoryview."""
+        return self.data
 
     def get_raw_bytes(self) -> bytes:
         """Return stream content as bytes."""
         return bytes(self.data)
+
+    def decode(
+        self,
+        *,
+        resolver: Any = None,
+        decrypt_fn: Optional[Callable[[bytes], bytes]] = None,
+        cache: bool = False,
+    ) -> bytes:
+        """Lazily decrypt and decompress this stream payload on demand.
+
+        Args:
+            resolver: Optional XRefResolver for dereferencing indirect /Filter or /DecodeParms.
+            decrypt_fn: Optional callable decrypting raw stream bytes before decompression.
+            cache: When True, retain decoded bytes in ``_decoded_cache`` for reuse.
+
+        Returns:
+            Decompressed stream bytes.
+        """
+        if cache and self._decoded_cache is not None:
+            return self._decoded_cache
+
+        raw = self.get_raw_bytes()
+        if decrypt_fn is not None:
+            raw = decrypt_fn(raw)
+
+        filter_val: Any = self.dict.get("Filter")
+        parms_val: Any = self.dict.get("DecodeParms")
+        if resolver is not None:
+            if filter_val is not None:
+                filter_val = resolver.dereference(filter_val)
+            if parms_val is not None:
+                parms_val = resolver.dereference(parms_val)
+
+        from anyconvert.pdf.filters import decode_stream
+
+        decoded = decode_stream(raw, filter_val, parms_val)
+        self._decode_count += 1
+        if cache:
+            self._decoded_cache = decoded
+        return decoded
+
+    def release_decoded_cache(self) -> None:
+        """Release any cached decoded bytes to reclaim memory."""
+        self._decoded_cache = None
 
 
 @dataclass

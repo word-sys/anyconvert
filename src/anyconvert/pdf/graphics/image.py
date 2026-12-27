@@ -35,8 +35,6 @@ def _is_smask_opaque(smask_stream: PDFStream, resolver: Optional[XRefResolver]) 
         return obj
 
     sdict = smask_stream.dict
-    filt = sdict.get("Filter")
-    parms = sdict.get("DecodeParms")
     decode_raw = deref(sdict.get("Decode"))
 
     dmin, dmax = 0.0, 1.0
@@ -50,8 +48,7 @@ def _is_smask_opaque(smask_stream: PDFStream, resolver: Optional[XRefResolver]) 
             pass
 
     try:
-        raw_payload = smask_stream.get_raw_bytes()
-        mask_bytes = decode_stream(raw_payload, filt, parms)
+        mask_bytes = smask_stream.decode(resolver=resolver, cache=False)
     except Exception:
         return False
 
@@ -200,11 +197,9 @@ class PDFImage:
         if st_name != "Image":
             raise PDFSyntaxError(f"Expected XObject /Subtype /Image, got {st_name!r}")
 
-        # Decompress stream data
-        filter_spec = sdict.get("Filter")
-        params_spec = sdict.get("DecodeParms")
-        raw_payload = stream.get_raw_bytes()
-        decoded_bytes = decode_stream(raw_payload, filter_spec, params_spec)
+        # Decompress stream data lazily on demand
+        filter_spec = deref(sdict.get("Filter"))
+        decoded_bytes = stream.decode(resolver=resolver, cache=False)
 
         # Detect JPX (JPEG 2000)
         is_jpx = False

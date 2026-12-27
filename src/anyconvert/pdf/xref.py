@@ -159,7 +159,8 @@ class XRefResolver:
             reader if isinstance(reader, ByteReader) else ByteReader(reader)
         )
         self._table: Optional[XRefTable] = None
-        self._obj_stm_cache: Dict[int, Dict[int, PDFObject]] = {}
+        # Lazy /ObjStm index: obj_stm_id -> (decompressed_view, {obj_id: (abs_start, abs_end)})
+        self._obj_stm_cache: Dict[int, Tuple[memoryview, Dict[int, Tuple[int, int]]]] = {}
         self._object_cache: Dict[int, PDFObject] = {}
 
     @property
@@ -476,76 +477,74 @@ class XRefResolver:
     def _resolve_from_obj_stm(
         self, obj_stm_id: int, target_obj_id: int, index_in_stm: int
     ) -> PDFObject:
-        """Resolve an object stored inside a compressed object stream (/Type /ObjStm)."""
-        if obj_stm_id in self._obj_stm_cache:
-            cached_stm = self._obj_stm_cache[obj_stm_id]
-            if target_obj_id in cached_stm:
-                return cached_stm[target_obj_id]
+        """Lazily resolve a single object stored inside a compressed /Type /ObjStm stream."""
+        index_entry = self._obj_stm_cache.get(obj_stm_id)
+        if index_entry is None:
+            stm_obj = self.resolve_object(obj_stm_id)
+            if not isinstance(stm_obj, PDFStream):
+                raise PDFObjectError(
+                    f"Object {obj_stm_id} expected to be /ObjStm stream, got {type(stm_obj).__name__}",
+                    obj_id=obj_stm_id,
+                )
 
-        # Resolve the /ObjStm container object itself
-        stm_obj = self.resolve_object(obj_stm_id)
-        if not isinstance(stm_obj, PDFStream):
+            sdict = stm_obj.dict
+            num_objects = sdict.get("N")
+            first_offset = sdict.get("First")
+
+            if not isinstance(num_objects, int) or not isinstance(first_offset, int):
+                raise PDFObjectError(
+                    f"/ObjStm {obj_stm_id} missing /N or /First parameters",
+                    obj_id=obj_stm_id,
+                )
+
+            uncompressed = stm_obj.decode(resolver=self, cache=False)
+            uncompressed_view = memoryview(uncompressed).toreadonly()
+
+            # Parse only the integer header table [obj_id, relative_offset]
+            header_reader = ByteReader(uncompressed_view)
+            lexer = PDFLexer(header_reader)
+
+            entries: List[Tuple[int, int]] = []
+            for _ in range(num_objects):
+                tok_id = lexer.next_token()
+                tok_off = lexer.next_token()
+                if tok_id.type != TokenType.NUMBER or tok_off.type != TokenType.NUMBER:
+                    break
+                entries.append((int(tok_id.value), int(tok_off.value)))
+
+            offsets_map: Dict[int, Tuple[int, int]] = {}
+            total_len = len(uncompressed_view)
+            for i, (oid, rel_off) in enumerate(entries):
+                abs_start = first_offset + rel_off
+                abs_end = (
+                    first_offset + entries[i + 1][1]
+                    if i + 1 < len(entries)
+                    else total_len
+                )
+                offsets_map[oid] = (abs_start, abs_end)
+
+            index_entry = (uncompressed_view, offsets_map)
+            self._obj_stm_cache[obj_stm_id] = index_entry
+
+        uncompressed_view, offsets_map = index_entry
+        span = offsets_map.get(target_obj_id)
+        if span is None:
             raise PDFObjectError(
-                f"Object {obj_stm_id} expected to be /ObjStm stream, got {type(stm_obj).__name__}",
-                obj_id=obj_stm_id,
+                f"Object {target_obj_id} not found in /ObjStm {obj_stm_id}",
+                obj_id=target_obj_id,
             )
 
-        sdict = stm_obj.dict
-        num_objects = sdict.get("N")
-        first_offset = sdict.get("First")
-
-        if not isinstance(num_objects, int) or not isinstance(first_offset, int):
+        abs_start, abs_end = span
+        # Demand-driven: parse ONLY the requested object from the zero-copy slice
+        obj_reader = ByteReader(uncompressed_view[abs_start:abs_end])
+        parser = PDFParser(obj_reader)
+        obj_val = parser.parse_object()
+        if obj_val is None:
             raise PDFObjectError(
-                f"/ObjStm {obj_stm_id} missing /N or /First parameters",
-                obj_id=obj_stm_id,
+                f"Failed to parse object {target_obj_id} from /ObjStm {obj_stm_id}",
+                obj_id=target_obj_id,
             )
-
-        # Decompress stream
-        raw = stm_obj.get_raw_bytes()
-        filter_name = sdict.get("Filter")
-        uncompressed: bytes
-        if filter_name == PDFName("FlateDecode") or filter_name == "FlateDecode":
-            uncompressed = zlib.decompress(raw)
-        else:
-            uncompressed = raw
-
-        # Parse header: N pairs of integers [obj_id, relative_offset]
-        header_reader = ByteReader(uncompressed)
-        lexer = PDFLexer(header_reader)
-
-        entries: List[Tuple[int, int]] = []
-        for _ in range(num_objects):
-            tok_id = lexer.next_token()
-            tok_off = lexer.next_token()
-            if tok_id.type != TokenType.NUMBER or tok_off.type != TokenType.NUMBER:
-                break
-            entries.append((int(tok_id.value), int(tok_off.value)))
-
-        # Parse each object from the uncompressed stream
-        stm_cache: Dict[int, PDFObject] = {}
-        for i, (oid, rel_off) in enumerate(entries):
-            abs_start = first_offset + rel_off
-            abs_end = (
-                first_offset + entries[i + 1][1]
-                if i + 1 < len(entries)
-                else len(uncompressed)
-            )
-
-            obj_reader = ByteReader(uncompressed[abs_start:abs_end])
-            parser = PDFParser(obj_reader)
-            obj_val = parser.parse_object()
-            if obj_val is not None:
-                stm_cache[oid] = obj_val
-
-        self._obj_stm_cache[obj_stm_id] = stm_cache
-
-        if target_obj_id in stm_cache:
-            return stm_cache[target_obj_id]
-
-        raise PDFObjectError(
-            f"Object {target_obj_id} not found in /ObjStm {obj_stm_id}",
-            obj_id=target_obj_id,
-        )
+        return obj_val
 
     def dereference(self, obj: Any) -> Any:
         """Resolve PDFIndirectRef recursively to its concrete underlying value."""

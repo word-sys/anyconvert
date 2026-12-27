@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import pathlib
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from anyconvert.common.reader import ByteReader
 from anyconvert.exceptions import (
@@ -19,7 +19,6 @@ from anyconvert.exceptions import (
     PDFSyntaxError,
 )
 from anyconvert.pdf.crypto.handler import SecurityHandler
-from anyconvert.pdf.filters import decode_stream
 from anyconvert.pdf.parser import (
     PDFArray,
     PDFDict,
@@ -95,6 +94,8 @@ class PDFDocument:
         "_resolver",
         "_catalog",
         "_info",
+        "_pages_root",
+        "_page_count_cache",
         "_page_refs",
         "_page_dicts",
         "_security_handler",
@@ -125,6 +126,8 @@ class PDFDocument:
         self._resolver: XRefResolver = XRefResolver(reader)
         self._catalog: Optional[PDFDict] = None
         self._info: Optional[PDFDict] = None
+        self._pages_root: Optional[PDFDict] = None
+        self._page_count_cache: Optional[int] = None
         self._page_refs: Optional[List[PDFDict]] = None
         self._page_dicts: Dict[int, PDFDict] = {}
         self._security_handler: Optional[SecurityHandler] = None
@@ -196,64 +199,160 @@ class PDFDocument:
         """Return True if the document has an /Encrypt dictionary."""
         return "Encrypt" in self.trailer
 
+    def _get_pages_root(self) -> PDFDict:
+        """Return and cache the root /Pages dictionary from catalog."""
+        if self._pages_root is None:
+            pages_root_ref = self.catalog.get("Pages")
+            if pages_root_ref is None:
+                raise PDFSyntaxError("Catalog dictionary missing /Pages pointer")
+            pages_root = self._resolver.dereference(pages_root_ref)
+            if not isinstance(pages_root, PDFDict):
+                raise PDFSyntaxError("Catalog /Pages is not a dictionary")
+            self._pages_root = pages_root
+        return self._pages_root
+
     @property
     def page_count(self) -> int:
-        """Total number of pages in the document."""
+        """Total number of pages in the document (O(1) via /Pages /Count when available)."""
+        if self._page_count_cache is not None:
+            return self._page_count_cache
+        if self._page_refs is not None:
+            self._page_count_cache = len(self._page_refs)
+            return self._page_count_cache
+
+        pages_root = self._get_pages_root()
+        raw_count = self._resolver.dereference(pages_root.get("Count"))
+        if isinstance(raw_count, int) and raw_count >= 0:
+            self._page_count_cache = raw_count
+            return raw_count
+
         self._ensure_page_tree()
         assert self._page_refs is not None
-        return len(self._page_refs)
+        self._page_count_cache = len(self._page_refs)
+        return self._page_count_cache
 
     def _ensure_page_tree(self) -> None:
         """Traverse the page tree (/Pages -> /Kids) and cache all leaf /Page dictionaries."""
         if self._page_refs is not None:
             return
 
-        pages_root_ref = self.catalog.get("Pages")
-        if pages_root_ref is None:
-            raise PDFSyntaxError("Catalog dictionary missing /Pages pointer")
-
-        pages_root = self._resolver.dereference(pages_root_ref)
-        if not isinstance(pages_root, PDFDict):
-            raise PDFSyntaxError("Catalog /Pages is not a dictionary")
-
+        pages_root = self._get_pages_root()
         leaves: List[PDFDict] = []
+        visited: Set[int] = set()
+        pages_root_ref = self.catalog.get("Pages")
+        if isinstance(pages_root_ref, PDFIndirectRef):
+            visited.add(pages_root_ref.obj_id)
         # Inheritable attributes stack
-        self._collect_pages(pages_root, inherited={}, out_leaves=leaves)
+        self._collect_pages(pages_root, inherited={}, out_leaves=leaves, visited=visited)
         self._page_refs = leaves
+        self._page_count_cache = len(leaves)
 
     def _collect_pages(
         self,
         node: PDFDict,
         inherited: Dict[str, Any],
         out_leaves: List[PDFDict],
+        visited: Optional[Set[int]] = None,
     ) -> None:
         """Recursively collect leaf Page dictionaries, propagating inherited attributes."""
-        # Update inherited attributes from this node
+        seen = visited if visited is not None else set()
         curr_inherited = dict(inherited)
         for attr in ("MediaBox", "CropBox", "Resources", "Rotate"):
             if attr in node:
                 curr_inherited[attr] = node[attr]
 
-        node_type = node.get("Type")
-        if node_type == "Page" or node_type == PDFName("Page"):
-            # Leaf page: apply inherited attributes that are not already defined on the leaf
-            page_dict = PDFDict(node)
-            for attr, val in curr_inherited.items():
-                if attr not in page_dict:
-                    page_dict[attr] = val
-            out_leaves.append(page_dict)
+        if self._is_leaf_page(node):
+            out_leaves.append(self._apply_inherited(node, curr_inherited))
             return
 
-        # Intermediate Pages node: traverse /Kids
-        kids = node.get("Kids")
+        kids = self._resolver.dereference(node.get("Kids"))
         if isinstance(kids, (list, PDFArray)):
             for kid_ref in kids:
+                if isinstance(kid_ref, PDFIndirectRef):
+                    if kid_ref.obj_id in seen:
+                        continue
+                    seen.add(kid_ref.obj_id)
                 kid_obj = self._resolver.dereference(kid_ref)
                 if isinstance(kid_obj, PDFDict):
-                    self._collect_pages(kid_obj, curr_inherited, out_leaves)
+                    self._collect_pages(kid_obj, curr_inherited, out_leaves, seen)
+
+    @staticmethod
+    def _is_leaf_page(node: PDFDict) -> bool:
+        node_type = node.get("Type")
+        if node_type == "Page" or node_type == PDFName("Page"):
+            return True
+        if node_type == "Pages" or node_type == PDFName("Pages"):
+            return False
+        return "Kids" not in node
+
+    @staticmethod
+    def _apply_inherited(page_node: PDFDict, inherited: Dict[str, Any]) -> PDFDict:
+        page_dict = PDFDict(page_node)
+        for attr, val in inherited.items():
+            if attr not in page_dict:
+                page_dict[attr] = val
+        return page_dict
+
+    def _resolve_page_lazy(self, page_index: int) -> Optional[PDFDict]:
+        """Resolve a single page dictionary on demand in O(1)/O(log N) without loading siblings."""
+        pages_root_ref = self.catalog.get("Pages")
+        node = self._get_pages_root()
+        inherited: Dict[str, Any] = {}
+        remaining = page_index
+        visited: Set[int] = set()
+        if isinstance(pages_root_ref, PDFIndirectRef):
+            visited.add(pages_root_ref.obj_id)
+
+        while True:
+            for attr in ("MediaBox", "CropBox", "Resources", "Rotate"):
+                if attr in node:
+                    inherited[attr] = node[attr]
+
+            kids = self._resolver.dereference(node.get("Kids"))
+            if not isinstance(kids, (list, PDFArray)):
+                return None
+
+            node_count = self._resolver.dereference(node.get("Count"))
+            # O(1) fast path for flat /Pages nodes where every kid is a single leaf /Page
+            if (
+                isinstance(node_count, int)
+                and len(kids) == node_count
+                and 0 <= remaining < len(kids)
+            ):
+                kid_obj = self._resolver.dereference(kids[remaining])
+                if isinstance(kid_obj, PDFDict) and self._is_leaf_page(kid_obj):
+                    return self._apply_inherited(kid_obj, inherited)
+
+            # Balanced tree O(log N) walk: skip entire subtrees using /Count
+            descended = False
+            for kid_ref in kids:
+                kid_obj = self._resolver.dereference(kid_ref)
+                if not isinstance(kid_obj, PDFDict):
+                    continue
+                if self._is_leaf_page(kid_obj):
+                    if remaining == 0:
+                        return self._apply_inherited(kid_obj, inherited)
+                    remaining -= 1
+                else:
+                    sub_count = self._resolver.dereference(kid_obj.get("Count"))
+                    if not isinstance(sub_count, int) or sub_count < 0:
+                        return None
+                    if remaining >= sub_count:
+                        remaining -= sub_count
+                        continue
+                    if isinstance(kid_ref, PDFIndirectRef):
+                        if kid_ref.obj_id in visited:
+                            return None
+                        visited.add(kid_ref.obj_id)
+                    node = kid_obj
+                    descended = True
+                    break
+
+            if not descended:
+                return None
 
     def get_page(self, page_index: int) -> PDFDict:
-        """Retrieve the page dictionary for zero-based page index.
+        """Retrieve the page dictionary for zero-based page index on demand.
 
         Args:
             page_index: Zero-based index (0 <= page_index < page_count).
@@ -264,15 +363,53 @@ class PDFDocument:
         Raises:
             IndexError: If page_index is out of range.
         """
+        if page_index < 0:
+            raise IndexError(
+                f"Page index {page_index} out of range (total pages: {self.page_count})"
+            )
+
+        cached = self._page_dicts.get(page_index)
+        if cached is not None:
+            return cached
+
+        if self._page_refs is not None:
+            if page_index >= len(self._page_refs):
+                raise IndexError(
+                    f"Page index {page_index} out of range (total pages: {len(self._page_refs)})"
+                )
+            return self._page_refs[page_index]
+
+        total = self.page_count
+        if page_index >= total:
+            raise IndexError(
+                f"Page index {page_index} out of range (total pages: {total})"
+            )
+
+        lazy_page = self._resolve_page_lazy(page_index)
+        if lazy_page is not None:
+            self._page_dicts[page_index] = lazy_page
+            return lazy_page
+
+        # Fallback for malformed trees with inaccurate or missing intermediate /Count
         self._ensure_page_tree()
         assert self._page_refs is not None
-
-        if page_index < 0 or page_index >= len(self._page_refs):
+        if page_index >= len(self._page_refs):
             raise IndexError(
                 f"Page index {page_index} out of range (total pages: {len(self._page_refs)})"
             )
-
         return self._page_refs[page_index]
+
+    def iter_pages(
+        self,
+        start: int = 0,
+        end: Optional[int] = None,
+    ) -> Iterator[Tuple[int, PDFDict]]:
+        """Yield ``(page_index, page_dict)`` pairs lazily for ``[start, end)``."""
+        total = self.page_count
+        stop = total if end is None else min(total, max(0, end))
+        begin = max(0, start)
+        for idx in range(begin, stop):
+            yield idx, self.get_page(idx)
 
     def get_page_box(
         self, page_dict: PDFDict, box_name: str = "MediaBox"
@@ -286,9 +423,9 @@ class PDFDocument:
         Returns:
             Tuple[float, float, float, float]: (x0, y0, x1, y1). Defaults to standard letter (0, 0, 612, 792).
         """
-        raw_box = page_dict.get(box_name)
+        raw_box = self._resolver.dereference(page_dict.get(box_name))
         if raw_box is None and box_name != "MediaBox":
-            raw_box = page_dict.get("MediaBox")
+            raw_box = self._resolver.dereference(page_dict.get("MediaBox"))
 
         if isinstance(raw_box, (list, PDFArray)) and len(raw_box) >= 4:
             try:
@@ -305,7 +442,7 @@ class PDFDocument:
 
     def get_page_rotation(self, page_dict: PDFDict) -> int:
         """Return clockwise page rotation in degrees (0, 90, 180, 270)."""
-        rot = page_dict.get("Rotate", 0)
+        rot = self._resolver.dereference(page_dict.get("Rotate", 0))
         if isinstance(rot, int):
             return rot % 360
         return 0
@@ -373,15 +510,13 @@ class PDFDocument:
             meta[key_name] = val_str
         return meta
 
-    def get_page_content_bytes(self, page_dict: PDFDict) -> bytes:
-        """Extract, decrypt, decompress, and concatenate all /Contents stream payloads for a page.
-
-        Returns:
-            bytes: Decompressed content stream bytes.
-        """
+    def get_page_content_streams(
+        self, page_dict: PDFDict
+    ) -> List[Tuple[PDFStream, Optional[Tuple[int, int]]]]:
+        """Return lazy ``(PDFStream, optional_obj_ref)`` handles for a page without decompressing."""
         contents_ref = page_dict.get("Contents")
         if contents_ref is None:
-            return b""
+            return []
 
         stream_entries: List[Tuple[PDFStream, Optional[Tuple[int, int]]]] = []
 
@@ -408,23 +543,65 @@ class PDFDocument:
                 elif isinstance(item, PDFStream):
                     stream_entries.append((item, None))
 
+        return stream_entries
+
+    def get_page_image_streams(self, page_dict: PDFDict) -> Dict[str, PDFStream]:
+        """Return lazy ``{name: PDFStream}`` handles for Image XObjects without decompressing them."""
+        resources = self._resolver.dereference(page_dict.get("Resources"))
+        if not isinstance(resources, PDFDict):
+            return {}
+        xobjects = self._resolver.dereference(resources.get("XObject"))
+        if not isinstance(xobjects, PDFDict):
+            return {}
+
+        images: Dict[str, PDFStream] = {}
+        for k, raw_ref in xobjects.items():
+            xobj = self._resolver.dereference(raw_ref)
+            if not isinstance(xobj, PDFStream):
+                continue
+            subtype = self._resolver.dereference(xobj.dict.get("Subtype"))
+            if subtype == "Image" or subtype == PDFName("Image"):
+                images[str(k).lstrip("/")] = xobj
+        return images
+
+    def get_page_content_bytes(self, page_dict: PDFDict) -> bytes:
+        """Extract, decrypt, decompress, and concatenate all /Contents stream payloads for a page.
+
+        Returns:
+            bytes: Decompressed content stream bytes.
+        """
+        stream_entries = self.get_page_content_streams(page_dict)
+        if not stream_entries:
+            return b""
+
+        handler = self._security_handler
         out_chunks: List[bytes] = []
         for stm, ref_tuple in stream_entries:
-            raw = stm.get_raw_bytes()
-            if self._security_handler is not None and ref_tuple is not None:
-                try:
-                    raw = self._security_handler.decrypt_data(
-                        raw, obj_id=ref_tuple[0], gen=ref_tuple[1], is_stream=True
-                    )
-                except Exception:
-                    pass
+            decrypt_fn: Optional[Callable[[bytes], bytes]] = None
+            if handler is not None and ref_tuple is not None:
+                oid, gen = ref_tuple
 
-            filter_val = stm.dict.get("Filter")
-            parms_val = stm.dict.get("DecodeParms")
+                def _decrypt(raw_data: bytes, _oid: int = oid, _gen: int = gen) -> bytes:
+                    try:
+                        return handler.decrypt_data(
+                            raw_data, obj_id=_oid, gen=_gen, is_stream=True
+                        )
+                    except Exception:
+                        return raw_data
+
+                decrypt_fn = _decrypt
+
             try:
-                decompressed = decode_stream(raw, filter_val, parms_val)
+                decompressed = stm.decode(
+                    resolver=self._resolver,
+                    decrypt_fn=decrypt_fn,
+                    cache=False,
+                )
                 out_chunks.append(decompressed)
             except Exception:
-                out_chunks.append(raw)
+                raw_fallback = stm.get_raw_bytes()
+                if decrypt_fn is not None:
+                    raw_fallback = decrypt_fn(raw_fallback)
+                out_chunks.append(raw_fallback)
 
         return b"\n".join(out_chunks)
