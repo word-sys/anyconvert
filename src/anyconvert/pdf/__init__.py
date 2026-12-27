@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from anyconvert.pdf.document import PDFDocument
+from anyconvert.pdf.document import LinearizationInfo, PDFDocument, PrimaryHintTable
 from anyconvert.pdf.lexer import PDFLexer, Token, TokenType
 from anyconvert.pdf.parser import (
     PDFArray,
@@ -43,5 +43,7 @@ __all__ = [
     "XRefTable",
     "XRefResolver",
     "PDFDocument",
+    "LinearizationInfo",
+    "PrimaryHintTable",
     "reverse_png_predictor",
 ]

@@ -7,12 +7,14 @@ Implements complete cross-reference resolution adhering to PDF 32000-1 §7.5:
 - Cross-reference streams (/Type /XRef) with /W and /Index decoding.
 - Flate / PNG predictor row reversal for cross-reference stream payloads.
 - Compressed object streams (/Type /ObjStm) with /N and /First parsing.
+- Linear byte-scan auto-reconstruction for missing, truncated, or shifted XRef tables.
 """
 
 from __future__ import annotations
 
+import bisect
 from collections import OrderedDict
-import io
+import re
 import zlib
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -37,6 +39,49 @@ DEFAULT_OBJECT_CACHE_MAX_ENTRIES: int = 2048
 DEFAULT_OBJECT_CACHE_MAX_BYTES: int = 32 * 1024 * 1024
 DEFAULT_OBJ_STM_CACHE_MAX_ENTRIES: int = 16
 DEFAULT_OBJ_STM_CACHE_MAX_BYTES: int = 16 * 1024 * 1024
+
+_OBJ_HEADER_RE = re.compile(
+    rb"(?<![0-9A-Za-z_/.])(\d+)[ \t\r\n\x00\f]+(\d+)[ \t\r\n\x00\f]+obj"
+    rb"(?=$|[\x00\t\n\f\r \(\)\[\]<>/{}%])"
+)
+_TRAILER_RE = re.compile(rb"(?<![0-9A-Za-z_/.])trailer(?=$|[\x00\t\n\f\r <%])")
+_INFO_KEYS: frozenset[str] = frozenset(
+    {
+        "Title",
+        "Author",
+        "Subject",
+        "Keywords",
+        "Creator",
+        "Producer",
+        "CreationDate",
+        "ModDate",
+    }
+)
+_TRAILER_XREF_STREAM_KEYS: Tuple[str, ...] = ("Root", "Info", "Encrypt", "ID", "Size")
+
+
+def _is_inside_comment(view: memoryview, offset: int) -> bool:
+    """Return True if byte offset lies after '%' on the same line."""
+    i = offset - 1
+    while i >= 0:
+        b = view[i]
+        if b == 0x0A or b == 0x0D:
+            return False
+        if b == 0x25:  # '%'
+            return True
+        i -= 1
+    return False
+
+
+def _offset_in_ranges(offset: int, ranges: Sequence[Tuple[int, int]]) -> bool:
+    """Return True if offset falls within any sorted non-overlapping [start, end) range."""
+    if not ranges:
+        return False
+    idx = bisect.bisect_right(ranges, (offset, float("inf"))) - 1
+    if idx >= 0:
+        start, end = ranges[idx]
+        return start <= offset < end
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,16 +145,21 @@ class XRefEntry:
 class XRefTable:
     """Aggregated cross-reference index and trailer dictionary across all revisions."""
 
-    __slots__ = ("entries", "trailer")
+    __slots__ = ("entries", "trailer", "reconstructed")
 
     def __init__(self) -> None:
         self.entries: Dict[int, XRefEntry] = {}
         self.trailer: PDFDict = PDFDict()
+        self.reconstructed: bool = False
 
     def add_entry(self, entry: XRefEntry) -> None:
         """Add an entry if not already present (newer revisions take precedence)."""
         if entry.obj_id not in self.entries:
             self.entries[entry.obj_id] = entry
+
+    def set_entry(self, entry: XRefEntry) -> None:
+        """Set or overwrite an entry unconditionally (for forward linear scans)."""
+        self.entries[entry.obj_id] = entry
 
     def get_entry(self, obj_id: int) -> Optional[XRefEntry]:
         """Retrieve cross-reference entry for object ID."""
@@ -119,7 +169,11 @@ class XRefTable:
         return len(self.entries)
 
     def __repr__(self) -> str:
-        return f"XRefTable(entries_count={len(self.entries)}, trailer_keys={list(self.trailer.keys())})"
+        return (
+            f"XRefTable(entries_count={len(self.entries)}, "
+            f"trailer_keys={list(self.trailer.keys())}, "
+            f"reconstructed={self.reconstructed})"
+        )
 
 
 def reverse_png_predictor(data: bytes, columns: int, bpp: int = 1) -> bytes:
@@ -403,6 +457,11 @@ class XRefResolver:
             self._table = self.load_xref_table()
         return self._table
 
+    @property
+    def is_reconstructed(self) -> bool:
+        """Return True if the active cross-reference table was auto-reconstructed."""
+        return self.table.reconstructed
+
     def locate_startxref(self) -> int:
         """Scan backwards from EOF to locate startxref pointer.
 
@@ -436,28 +495,263 @@ class XRefResolver:
         return int(tok.value)
 
     def load_xref_table(self) -> XRefTable:
-        """Traverse all cross-reference sections and build complete XRefTable."""
+        """Traverse all cross-reference sections, falling back to linear reconstruction."""
+        try:
+            table = XRefTable()
+            visited_offsets: Set[int] = set()
+
+            start_offset = self.locate_startxref()
+            if start_offset <= 0 or start_offset >= self._reader.length:
+                raise PDFSyntaxError(
+                    f"Invalid startxref offset {start_offset} for length {self._reader.length}",
+                    offset=start_offset,
+                )
+            next_offset: Optional[int] = start_offset
+
+            while next_offset is not None:
+                if next_offset <= 0 or next_offset >= self._reader.length:
+                    raise PDFSyntaxError(
+                        f"Invalid /Prev xref offset {next_offset} for length {self._reader.length}",
+                        offset=next_offset,
+                    )
+                if next_offset in visited_offsets:
+                    break  # Prevent circular revision loop
+                visited_offsets.add(next_offset)
+
+                self._reader.seek(next_offset)
+                self._reader.skip_whitespace()
+
+                # Determine whether this offset points to a classic 'xref' or an XRef stream
+                if self._reader.match(b"xref"):
+                    prev = self._parse_classic_xref(table, next_offset)
+                else:
+                    prev = self._parse_stream_xref(table, next_offset)
+
+                next_offset = prev
+
+            if not any(not e.is_free for e in table.entries.values()):
+                raise PDFSyntaxError("Cross-reference table contains no live object entries")
+
+            return table
+        except (PDFSyntaxError, PDFObjectError, EOFError, ValueError, zlib.error):
+            return self.reconstruct_xref_table()
+
+    def repair_xref_table(self) -> XRefTable:
+        """Force linear reconstruction of the XRef table and clear stale caches."""
+        rebuilt = self.reconstruct_xref_table()
+        self._table = rebuilt
+        self.clear_caches()
+        return rebuilt
+
+    def reconstruct_xref_table(self) -> XRefTable:
+        """Rebuild the cross-reference table and trailer via a linear byte scan.
+
+        Scans forward for valid ``N G obj`` indirect object definitions while
+        skipping comments and stream payloads, unpacks any ``/Type /ObjStm``
+        compressed object streams, and recovers trailer keys (including ``/Root``,
+        ``/Info``, and ``/Encrypt``) from any readable trailer dicts or object types.
+
+        Raises:
+            PDFSyntaxError: If no valid PDF indirect objects exist in the buffer.
+        """
+        view = self._reader.view
+        length = len(view)
         table = XRefTable()
-        visited_offsets: Set[int] = set()
+        obj_offsets: Dict[int, int] = {}
+        stream_ranges: List[Tuple[int, int]] = []
+        catalog_ref: Optional[PDFIndirectRef] = None
+        info_ref: Optional[PDFIndirectRef] = None
+        encrypt_ref: Optional[PDFIndirectRef] = None
+        xref_stream_dicts: List[Tuple[int, PDFDict]] = []
+        obj_stm_candidates: Dict[int, Tuple[int, PDFStream]] = {}
 
-        next_offset: Optional[int] = self.locate_startxref()
+        def _classify_dict(d: PDFDict, ref: PDFIndirectRef) -> None:
+            nonlocal catalog_ref, info_ref, encrypt_ref
+            type_val = d.get("Type")
+            if type_val == PDFName("Catalog"):
+                catalog_ref = ref
+            elif d.get("Filter") == PDFName("Standard") or all(
+                k in d for k in ("V", "R", "O", "U")
+            ):
+                encrypt_ref = ref
+            elif type_val is None and any(k in d for k in _INFO_KEYS):
+                info_ref = ref
 
-        while next_offset is not None and next_offset > 0:
-            if next_offset in visited_offsets:
-                break  # Prevent circular revision loop
-            visited_offsets.add(next_offset)
+        pos = 0
+        while pos < length:
+            m = _OBJ_HEADER_RE.search(view, pos)
+            if m is None:
+                break
 
-            self._reader.seek(next_offset)
-            self._reader.skip_whitespace()
+            obj_start = m.start(1)
+            if _is_inside_comment(view, obj_start):
+                pos = m.end()
+                continue
 
-            # Determine whether this offset points to a classic 'xref' or an XRef stream
-            if self._reader.match(b"xref"):
-                prev = self._parse_classic_xref(table, next_offset)
+            obj_id = int(m.group(1))
+            gen = int(m.group(2))
+            if obj_id <= 0 or gen < 0 or gen > 65535:
+                pos = m.end()
+                continue
+
+            self._reader.seek(obj_start)
+            try:
+                parsed = PDFParser(self._reader).parse_object()
+            except (PDFSyntaxError, EOFError, ValueError):
+                pos = m.end()
+                continue
+
+            if not isinstance(parsed, PDFIndirectObject) or parsed.obj_id != obj_id:
+                pos = m.end()
+                continue
+
+            end_pos = max(m.end(), self._reader.pos)
+            table.set_entry(
+                XRefEntry(
+                    obj_id=obj_id,
+                    generation=gen,
+                    offset=obj_start,
+                    is_free=False,
+                )
+            )
+            obj_offsets[obj_id] = obj_start
+
+            val = parsed.value
+            if isinstance(val, PDFDict):
+                _classify_dict(val, PDFIndirectRef(obj_id, gen))
+            elif isinstance(val, PDFStream):
+                stream_ranges.append((obj_start, end_pos))
+                sdict = val.dict
+                type_val = sdict.get("Type")
+                if type_val == PDFName("XRef"):
+                    xref_stream_dicts.append((obj_start, sdict))
+                elif type_val == PDFName("ObjStm"):
+                    obj_stm_candidates[obj_id] = (obj_start, val)
+
+            pos = end_pos
+
+        # Unpack any compressed /Type /ObjStm streams discovered during the scan
+        for stm_id, (stm_offset, stm_obj) in obj_stm_candidates.items():
+            num_objects = stm_obj.dict.get("N")
+            first_offset = stm_obj.dict.get("First")
+            if (
+                not isinstance(num_objects, int)
+                or not isinstance(first_offset, int)
+                or num_objects < 0
+                or first_offset < 0
+            ):
+                continue
+
+            try:
+                uncompressed = stm_obj.decode(resolver=None, cache=False)
+            except Exception:
+                continue
+
+            header_reader = ByteReader(uncompressed)
+            lexer = PDFLexer(header_reader)
+            entries: List[Tuple[int, int]] = []
+            for _ in range(num_objects):
+                tok_id = lexer.next_token()
+                tok_off = lexer.next_token()
+                if tok_id.type != TokenType.NUMBER or tok_off.type != TokenType.NUMBER:
+                    break
+                entries.append((int(tok_id.value), int(tok_off.value)))
+
+            total_len = len(uncompressed)
+            for idx, (inner_id, rel_off) in enumerate(entries):
+                if inner_id <= 0:
+                    continue
+                if inner_id not in obj_offsets or stm_offset >= obj_offsets[inner_id]:
+                    table.set_entry(
+                        XRefEntry(
+                            obj_id=inner_id,
+                            generation=0,
+                            offset=0,
+                            is_free=False,
+                            in_obj_stm=True,
+                            obj_stm_id=stm_id,
+                            index_in_stm=idx,
+                        )
+                    )
+                    obj_offsets[inner_id] = stm_offset
+
+                if catalog_ref is None or info_ref is None or encrypt_ref is None:
+                    abs_start = first_offset + rel_off
+                    abs_end = (
+                        first_offset + entries[idx + 1][1]
+                        if idx + 1 < len(entries)
+                        else total_len
+                    )
+                    if 0 <= abs_start < abs_end <= total_len:
+                        try:
+                            inner_val = PDFParser(
+                                ByteReader(uncompressed[abs_start:abs_end])
+                            ).parse_object()
+                        except Exception:
+                            continue
+                        if isinstance(inner_val, PDFDict):
+                            _classify_dict(inner_val, PDFIndirectRef(inner_id, 0))
+
+        if not table.entries:
+            raise PDFSyntaxError(
+                "Cannot reconstruct XRef table: no valid PDF objects found"
+            )
+
+        # Recover trailer metadata from readable trailer dicts and /Type /XRef streams
+        candidate_trailers: List[Tuple[int, PDFDict, bool]] = []
+        for tm in _TRAILER_RE.finditer(view):
+            t_start = tm.start()
+            if _offset_in_ranges(t_start, stream_ranges) or _is_inside_comment(
+                view, t_start
+            ):
+                continue
+            self._reader.seek(tm.end())
+            self._reader.skip_whitespace_and_comments()
+            try:
+                t_obj = PDFParser(self._reader).parse_object()
+            except (PDFSyntaxError, EOFError, ValueError):
+                continue
+            if isinstance(t_obj, PDFDict):
+                candidate_trailers.append((t_start, t_obj, False))
+
+        for off, xdict in xref_stream_dicts:
+            candidate_trailers.append((off, xdict, True))
+
+        # Newer revision offsets take precedence
+        candidate_trailers.sort(key=lambda item: item[0], reverse=True)
+        for _, tdict, is_xref_stream in candidate_trailers:
+            if is_xref_stream:
+                for k in _TRAILER_XREF_STREAM_KEYS:
+                    if k in tdict and k not in table.trailer:
+                        table.trailer[k] = tdict[k]
             else:
-                prev = self._parse_stream_xref(table, next_offset)
+                for k, v in tdict.items():
+                    if k == "Prev":
+                        continue
+                    if k not in table.trailer:
+                        table.trailer[k] = v
 
-            next_offset = prev
+        # Replace stale /Root pointing to a non-existent object
+        root_val = table.trailer.get("Root")
+        if isinstance(root_val, PDFIndirectRef) and root_val.obj_id not in table.entries:
+            if catalog_ref is not None:
+                table.trailer["Root"] = catalog_ref
+            else:
+                del table.trailer["Root"]
 
+        if "Root" not in table.trailer and catalog_ref is not None:
+            table.trailer["Root"] = catalog_ref
+        if "Info" not in table.trailer and info_ref is not None:
+            table.trailer["Info"] = info_ref
+        if "Encrypt" not in table.trailer and encrypt_ref is not None:
+            table.trailer["Encrypt"] = encrypt_ref
+
+        min_size = max(table.entries.keys()) + 1
+        existing_size = table.trailer.get("Size")
+        if not isinstance(existing_size, int) or existing_size < min_size:
+            table.trailer["Size"] = min_size
+
+        table.reconstructed = True
         return table
 
     def _parse_classic_xref(self, table: XRefTable, offset: int) -> Optional[int]:
@@ -475,6 +769,12 @@ class XRefResolver:
             if reader.match(b"trailer"):
                 break
 
+            if reader.is_eof:
+                raise PDFSyntaxError(
+                    f"Truncated classic xref table at offset {reader.pos}",
+                    offset=reader.pos,
+                )
+
             # Read subsection header: start_id count
             header_line = reader.read_line().decode("ascii", errors="replace").strip()
             if not header_line:
@@ -482,28 +782,59 @@ class XRefResolver:
 
             parts = header_line.split()
             if len(parts) != 2:
-                break
+                raise PDFSyntaxError(
+                    f"Invalid xref subsection header '{header_line}' at offset {reader.pos}",
+                    offset=reader.pos,
+                )
 
             try:
                 start_id = int(parts[0])
                 count = int(parts[1])
-            except ValueError:
-                break
+            except ValueError as err:
+                raise PDFSyntaxError(
+                    f"Non-integer xref subsection header '{header_line}'",
+                    offset=reader.pos,
+                ) from err
 
-            # Read count entries (each 20 bytes: nnnnnnnnnn ggggg f|n \r\n)
+            if start_id < 0 or count < 0:
+                raise PDFSyntaxError(
+                    f"Negative xref subsection header {start_id} {count}",
+                    offset=reader.pos,
+                )
+
+            # Read count entries (supports standard 20-byte CRLF/SP+LF and 19-byte LF lines)
             for i in range(count):
-                entry_line = reader.read_bytes(20)
-                line_str = bytes(entry_line).decode("ascii", errors="replace").strip()
+                if reader.is_eof:
+                    raise PDFSyntaxError(
+                        f"Truncated xref subsection at entry {start_id + i}",
+                        offset=reader.pos,
+                    )
+                entry_line = reader.read_line()
+                line_str = entry_line.decode("ascii", errors="replace").strip()
                 tokens = line_str.split()
-                if len(tokens) < 3:
-                    continue
+                if len(tokens) < 3 or tokens[2] not in ("f", "n"):
+                    raise PDFSyntaxError(
+                        f"Malformed xref entry '{line_str}' at offset {reader.pos}",
+                        offset=reader.pos,
+                    )
+
+                try:
+                    ent_offset = int(tokens[0])
+                    ent_gen = int(tokens[1])
+                except ValueError as err:
+                    raise PDFSyntaxError(
+                        f"Invalid numeric xref entry '{line_str}'",
+                        offset=reader.pos,
+                    ) from err
+
+                if ent_offset < 0 or ent_gen < 0:
+                    raise PDFSyntaxError(
+                        f"Negative xref entry values '{line_str}'",
+                        offset=reader.pos,
+                    )
 
                 obj_id = start_id + i
-                ent_offset = int(tokens[0])
-                ent_gen = int(tokens[1])
-                ent_type = tokens[2]
-
-                is_free = ent_type == "f"
+                is_free = tokens[2] == "f"
                 entry = XRefEntry(
                     obj_id=obj_id,
                     generation=ent_gen,
@@ -514,21 +845,30 @@ class XRefResolver:
 
         # Parse trailer
         reader.skip_whitespace_and_comments()
-        if reader.match(b"trailer", consume=True):
-            reader.skip_whitespace_and_comments()
-            parser = PDFParser(reader)
-            trailer_obj = parser.parse_object()
+        if not reader.match(b"trailer", consume=True):
+            raise PDFSyntaxError(
+                f"Missing 'trailer' keyword after classic xref at offset {reader.pos}",
+                offset=reader.pos,
+            )
 
-            if isinstance(trailer_obj, PDFDict):
-                # Merge into table trailer (first read trailer values take precedence)
-                for k, v in trailer_obj.items():
-                    if k not in table.trailer:
-                        table.trailer[k] = v
+        reader.skip_whitespace_and_comments()
+        parser = PDFParser(reader)
+        trailer_obj = parser.parse_object()
+        if not isinstance(trailer_obj, PDFDict):
+            raise PDFSyntaxError(
+                f"Expected trailer dictionary, got {type(trailer_obj).__name__}",
+                offset=reader.pos,
+            )
 
-                # Follow /Prev pointer if present
-                prev_val = trailer_obj.get("Prev")
-                if isinstance(prev_val, int):
-                    return prev_val
+        # Merge into table trailer (first read trailer values take precedence)
+        for k, v in trailer_obj.items():
+            if k not in table.trailer:
+                table.trailer[k] = v
+
+        # Follow /Prev pointer if present
+        prev_val = trailer_obj.get("Prev")
+        if isinstance(prev_val, int):
+            return prev_val
 
         return None
 
@@ -547,6 +887,12 @@ class XRefResolver:
         stream: PDFStream = obj.value
         sdict: PDFDict = stream.dict
 
+        if "Type" in sdict and sdict.get("Type") != PDFName("XRef"):
+            raise PDFSyntaxError(
+                f"Expected /Type /XRef stream at offset {offset}, got {sdict.get('Type')}",
+                offset=offset,
+            )
+
         # Merge trailer dictionary entries
         for k, v in sdict.items():
             if k not in table.trailer:
@@ -561,6 +907,11 @@ class XRefResolver:
         w1 = int(w_array[1])
         w2 = int(w_array[2])
         entry_size = w0 + w1 + w2
+        if w0 < 0 or w1 < 0 or w2 < 0 or entry_size <= 0:
+            raise PDFSyntaxError(
+                f"Invalid XRef stream /W field widths [{w0}, {w1}, {w2}]",
+                offset=offset,
+            )
 
         # Read /Index array: pairs [start_id, count, ...]
         index_array = sdict.get("Index")
@@ -680,22 +1031,50 @@ class XRefResolver:
         if entry.in_obj_stm:
             assert entry.obj_stm_id is not None
             assert entry.index_in_stm is not None
-            obj = self._resolve_from_obj_stm(entry.obj_stm_id, obj_id, entry.index_in_stm)
+            try:
+                obj = self._resolve_from_obj_stm(
+                    entry.obj_stm_id, obj_id, entry.index_in_stm
+                )
+            except (PDFSyntaxError, PDFObjectError, EOFError, ValueError, zlib.error):
+                if not self.table.reconstructed:
+                    try:
+                        self.repair_xref_table()
+                    except PDFSyntaxError as err:
+                        raise PDFObjectError(
+                            f"Failed to resolve compressed object {obj_id}",
+                            obj_id=obj_id,
+                        ) from err
+                    return self.resolve_object(obj_id)
+                raise
             self._cache_put_object(obj_id, obj)
             return obj
 
         # Case 2: Standard uncompressed object at file offset
-        self._reader.seek(entry.offset)
-        parser = PDFParser(self._reader)
-        parsed = parser.parse_object()
-        if parsed is None:
-            raise PDFObjectError(f"Failed to parse object {obj_id} at offset {entry.offset}", obj_id=obj_id)
+        parsed: Optional[PDFObject] = None
+        if 0 <= entry.offset < self._reader.length:
+            self._reader.seek(entry.offset)
+            parser = PDFParser(self._reader)
+            try:
+                parsed = parser.parse_object()
+            except (PDFSyntaxError, EOFError, ValueError):
+                parsed = None
 
-        if isinstance(parsed, PDFIndirectObject):
-            obj = parsed.value
-        else:
-            obj = parsed
+        if not isinstance(parsed, PDFIndirectObject) or parsed.obj_id != obj_id:
+            if not self.table.reconstructed:
+                try:
+                    self.repair_xref_table()
+                except PDFSyntaxError as err:
+                    raise PDFObjectError(
+                        f"Failed to parse object {obj_id} at offset {entry.offset}",
+                        obj_id=obj_id,
+                    ) from err
+                return self.resolve_object(obj_id)
+            raise PDFObjectError(
+                f"Failed to parse object {obj_id} at offset {entry.offset}",
+                obj_id=obj_id,
+            )
 
+        obj = parsed.value
         self._cache_put_object(obj_id, obj)
         return obj
 

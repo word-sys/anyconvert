@@ -7,11 +7,12 @@ and hierarchical page tree traversal with attribute inheritance.
 from __future__ import annotations
 
 from collections import OrderedDict
+from dataclasses import dataclass
 import pathlib
 import re
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
-from anyconvert.common.reader import ByteReader
+from anyconvert.common.reader import BitReader, ByteReader
 from anyconvert.exceptions import (
     PDFError,
     PDFObjectError,
@@ -24,14 +25,436 @@ from anyconvert.pdf.parser import (
     PDFArray,
     PDFDict,
     PDFHexString,
+    PDFIndirectObject,
     PDFIndirectRef,
     PDFName,
     PDFNull,
     PDFObject,
+    PDFParser,
     PDFStream,
     PDFString,
 )
 from anyconvert.pdf.xref import XRefResolver
+
+
+_HINT_TABLE_KEYS: Tuple[str, ...] = ("S", "T", "O", "A", "E", "V", "I", "C", "L", "R", "B")
+
+
+@dataclass(frozen=True, slots=True)
+class LinearizationInfo:
+    """Linearization parameter dictionary metadata (ISO 32000-1 Annex F.2)."""
+
+    version: float
+    file_length: int
+    primary_hint_offset: int
+    primary_hint_length: int
+    overflow_hint_offset: Optional[int]
+    overflow_hint_length: Optional[int]
+    first_page_obj_id: int
+    first_page_end_offset: int
+    page_count: int
+    main_xref_offset: int
+    first_page_index: int
+    obj_id: int
+    is_valid_length: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PageOffsetHintHeader:
+    """Page offset hint table header (ISO 32000-1 Annex F.4.2 Table F.3)."""
+
+    least_objects_per_page: int
+    first_page_object_offset: int
+    bits_delta_objects: int
+    least_page_length: int
+    bits_delta_page_length: int
+    least_content_offset: int
+    bits_delta_content_offset: int
+    least_content_length: int
+    bits_delta_content_length: int
+    bits_shared_object_count: int
+    bits_shared_object_id: int
+    bits_numerator: int
+    denominator: int
+
+
+@dataclass(frozen=True, slots=True)
+class PageHintEntry:
+    """Decoded page offset hint entry for a single page."""
+
+    page_index: int
+    num_objects: int
+    byte_offset: int
+    byte_length: int
+    content_offset: int
+    content_length: int
+    shared_object_indices: Tuple[int, ...]
+    shared_object_numerators: Tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SharedObjectHintHeader:
+    """Shared object hint table header (ISO 32000-1 Annex F.4.3 Table F.5)."""
+
+    first_shared_obj_id: int
+    first_shared_obj_offset: int
+    num_first_page_shared: int
+    total_shared_entries: int
+    bits_objects_per_group: int
+    least_group_length: int
+    bits_delta_group_length: int
+
+
+@dataclass(frozen=True, slots=True)
+class SharedObjectHintEntry:
+    """Decoded shared object group entry."""
+
+    index: int
+    byte_length: int
+    num_objects: int
+    has_signature: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PrimaryHintTable:
+    """Parsed primary hint stream containing page offset and optional shared object tables."""
+
+    page_header: PageOffsetHintHeader
+    pages: Tuple[PageHintEntry, ...]
+    shared_header: Optional[SharedObjectHintHeader]
+    shared_objects: Tuple[SharedObjectHintEntry, ...]
+    table_offsets: Dict[str, int]
+
+
+def _read_uint_bits(br: BitReader, width: int) -> int:
+    """Read an unsigned integer of width bits, returning 0 when width is 0."""
+    if width <= 0:
+        return 0
+    return br.read_bits(width)
+
+
+def _adjust_hint_offset(raw_offset: int, info: LinearizationInfo) -> int:
+    """Adjust stored Annex F hint byte offset for primary hint stream placement."""
+    if raw_offset >= info.primary_hint_offset:
+        return raw_offset + info.primary_hint_length
+    return raw_offset
+
+
+def parse_linearization_dict(reader: ByteReader) -> Optional[LinearizationInfo]:
+    """Inspect the first 1024 bytes of a PDF for a /Linearized parameter dictionary."""
+    if reader.length <= 0:
+        return None
+
+    head_len = min(1024, reader.length)
+    head = reader.sub_reader(0, head_len)
+    pdf_idx = head.find(b"%PDF-")
+    if pdf_idx == -1:
+        return None
+
+    head.seek(pdf_idx)
+    head.read_line_view()
+    head.skip_whitespace_and_comments()
+
+    try:
+        obj = PDFParser(head).parse_object()
+    except Exception:
+        return None
+
+    if not isinstance(obj, PDFIndirectObject) or not isinstance(obj.value, PDFDict):
+        return None
+
+    ldict = obj.value
+    if "Linearized" not in ldict:
+        return None
+
+    version_val = ldict.get("Linearized")
+    if isinstance(version_val, bool) or not isinstance(version_val, (int, float)):
+        return None
+
+    file_length = ldict.get("L")
+    hint_arr = ldict.get("H")
+    first_page_obj_id = ldict.get("O")
+    first_page_end = ldict.get("E")
+    page_count = ldict.get("N")
+    main_xref_offset = ldict.get("T")
+    first_page_index = ldict.get("P", 0)
+
+    if (
+        isinstance(file_length, bool)
+        or not isinstance(file_length, int)
+        or file_length <= 0
+    ):
+        return None
+    if not isinstance(hint_arr, (list, PDFArray)) or len(hint_arr) not in (2, 4):
+        return None
+
+    parsed_h: List[int] = []
+    for item in hint_arr:
+        if isinstance(item, bool) or not isinstance(item, int) or item <= 0:
+            return None
+        parsed_h.append(item)
+
+    if (
+        isinstance(first_page_obj_id, bool)
+        or not isinstance(first_page_obj_id, int)
+        or first_page_obj_id <= 0
+    ):
+        return None
+    if (
+        isinstance(first_page_end, bool)
+        or not isinstance(first_page_end, int)
+        or first_page_end < 0
+    ):
+        return None
+    if (
+        isinstance(page_count, bool)
+        or not isinstance(page_count, int)
+        or page_count < 0
+    ):
+        return None
+    if (
+        isinstance(main_xref_offset, bool)
+        or not isinstance(main_xref_offset, int)
+        or main_xref_offset < 0
+    ):
+        return None
+    if (
+        isinstance(first_page_index, bool)
+        or not isinstance(first_page_index, int)
+        or first_page_index < 0
+    ):
+        return None
+
+    overflow_off: Optional[int] = parsed_h[2] if len(parsed_h) == 4 else None
+    overflow_len: Optional[int] = parsed_h[3] if len(parsed_h) == 4 else None
+
+    return LinearizationInfo(
+        version=float(version_val),
+        file_length=file_length,
+        primary_hint_offset=parsed_h[0],
+        primary_hint_length=parsed_h[1],
+        overflow_hint_offset=overflow_off,
+        overflow_hint_length=overflow_len,
+        first_page_obj_id=first_page_obj_id,
+        first_page_end_offset=first_page_end,
+        page_count=page_count,
+        main_xref_offset=main_xref_offset,
+        first_page_index=first_page_index,
+        obj_id=obj.obj_id,
+        is_valid_length=(file_length == reader.length),
+    )
+
+
+def parse_primary_hint_stream(
+    stream: PDFStream,
+    info: LinearizationInfo,
+    *,
+    resolver: Any = None,
+    decrypt_fn: Optional[Callable[[bytes], bytes]] = None,
+) -> PrimaryHintTable:
+    """Decode an Annex F primary hint stream into page offset and shared object tables."""
+    sdict = stream.dict
+    table_offsets: Dict[str, int] = {}
+    for key in _HINT_TABLE_KEYS:
+        val = sdict.get(key)
+        if not isinstance(val, bool) and isinstance(val, int) and val >= 0:
+            table_offsets[key] = val
+
+    decoded = stream.decode(resolver=resolver, decrypt_fn=decrypt_fn, cache=False)
+    if len(decoded) < 36:
+        raise PDFSyntaxError(
+            f"Primary hint stream too short ({len(decoded)} bytes; expected at least 36)"
+        )
+
+    pr = ByteReader(decoded)
+    least_objects = pr.read_uint32_be()
+    first_page_obj_off = pr.read_uint32_be()
+    bits_delta_objects = pr.read_uint16_be()
+    least_page_len = pr.read_uint32_be()
+    bits_delta_page_len = pr.read_uint16_be()
+    least_content_off = pr.read_uint32_be()
+    bits_delta_content_off = pr.read_uint16_be()
+    least_content_len = pr.read_uint32_be()
+    bits_delta_content_len = pr.read_uint16_be()
+    bits_shared_count = pr.read_uint16_be()
+    bits_shared_id = pr.read_uint16_be()
+    bits_numerator = pr.read_uint16_be()
+    denominator = pr.read_uint16_be()
+
+    for width_name, width_val in (
+        ("bits_delta_objects", bits_delta_objects),
+        ("bits_delta_page_length", bits_delta_page_len),
+        ("bits_delta_content_offset", bits_delta_content_off),
+        ("bits_delta_content_length", bits_delta_content_len),
+        ("bits_shared_object_count", bits_shared_count),
+        ("bits_shared_object_id", bits_shared_id),
+        ("bits_numerator", bits_numerator),
+    ):
+        if width_val > 32:
+            raise PDFSyntaxError(
+                f"Invalid hint table bit width {width_name}={width_val} (max 32)"
+            )
+
+    page_header = PageOffsetHintHeader(
+        least_objects_per_page=least_objects,
+        first_page_object_offset=first_page_obj_off,
+        bits_delta_objects=bits_delta_objects,
+        least_page_length=least_page_len,
+        bits_delta_page_length=bits_delta_page_len,
+        least_content_offset=least_content_off,
+        bits_delta_content_offset=bits_delta_content_off,
+        least_content_length=least_content_len,
+        bits_delta_content_length=bits_delta_content_len,
+        bits_shared_object_count=bits_shared_count,
+        bits_shared_object_id=bits_shared_id,
+        bits_numerator=bits_numerator,
+        denominator=denominator,
+    )
+
+    n_pages = info.page_count
+    br = BitReader(pr, msb_first=True)
+
+    # Table F.4 section 1: number of objects per page
+    num_objects: List[int] = [
+        least_objects + _read_uint_bits(br, bits_delta_objects)
+        for _ in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    # Table F.4 section 2: page length in bytes
+    page_lengths: List[int] = [
+        least_page_len + _read_uint_bits(br, bits_delta_page_len)
+        for _ in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    # Table F.4 section 3: number of shared objects referenced per page
+    shared_counts: List[int] = [
+        _read_uint_bits(br, bits_shared_count) for _ in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    # Table F.4 section 4: shared object indices for each page
+    shared_indices_per_page: List[Tuple[int, ...]] = [
+        tuple(_read_uint_bits(br, bits_shared_id) for _ in range(shared_counts[p]))
+        for p in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    # Table F.4 section 5: fractional position numerators for each shared object ref
+    shared_nums_per_page: List[Tuple[int, ...]] = [
+        tuple(_read_uint_bits(br, bits_numerator) for _ in range(shared_counts[p]))
+        for p in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    # Table F.4 section 6: content stream offset from page object start
+    content_offsets: List[int] = [
+        least_content_off + _read_uint_bits(br, bits_delta_content_off)
+        for _ in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    # Table F.4 section 7: content stream length
+    content_lengths: List[int] = [
+        least_content_len + _read_uint_bits(br, bits_delta_content_len)
+        for _ in range(n_pages)
+    ]
+    br.align_to_byte()
+
+    pages: List[PageHintEntry] = []
+    unadjusted_offset = first_page_obj_off
+    for i in range(n_pages):
+        if i > 0:
+            unadjusted_offset += page_lengths[i - 1]
+        pages.append(
+            PageHintEntry(
+                page_index=i,
+                num_objects=num_objects[i],
+                byte_offset=_adjust_hint_offset(unadjusted_offset, info),
+                byte_length=page_lengths[i],
+                content_offset=content_offsets[i],
+                content_length=content_lengths[i],
+                shared_object_indices=shared_indices_per_page[i],
+                shared_object_numerators=shared_nums_per_page[i],
+            )
+        )
+
+    shared_header: Optional[SharedObjectHintHeader] = None
+    shared_objects: Tuple[SharedObjectHintEntry, ...] = ()
+
+    shared_off = table_offsets.get("S")
+    if shared_off is not None and 0 < shared_off < len(decoded):
+        try:
+            sr = ByteReader(decoded[shared_off:])
+            if sr.remaining >= 24:
+                first_shared_obj_id = sr.read_uint32_be()
+                raw_first_shared_off = sr.read_uint32_be()
+                num_first_page_shared = sr.read_uint32_be()
+                total_shared_entries = sr.read_uint32_be()
+                bits_objects_per_group = sr.read_uint16_be()
+                least_group_length = sr.read_uint32_be()
+                bits_delta_group_length = sr.read_uint16_be()
+
+                if bits_objects_per_group <= 32 and bits_delta_group_length <= 32:
+                    sbr = BitReader(sr, msb_first=True)
+
+                    group_lengths: List[int] = [
+                        least_group_length + _read_uint_bits(sbr, bits_delta_group_length)
+                        for _ in range(total_shared_entries)
+                    ]
+                    sbr.align_to_byte()
+
+                    sig_flags: List[bool] = [
+                        bool(sbr.read_bits(1)) for _ in range(total_shared_entries)
+                    ]
+                    sbr.align_to_byte()
+
+                    has_any_sig = False
+                    for flag in sig_flags:
+                        if flag:
+                            has_any_sig = True
+                            sbr.skip_bits(128)
+                    if has_any_sig:
+                        sbr.align_to_byte()
+
+                    group_obj_counts: List[int] = [
+                        1 + _read_uint_bits(sbr, bits_objects_per_group)
+                        for _ in range(total_shared_entries)
+                    ]
+                    sbr.align_to_byte()
+
+                    shared_header = SharedObjectHintHeader(
+                        first_shared_obj_id=first_shared_obj_id,
+                        first_shared_obj_offset=_adjust_hint_offset(
+                            raw_first_shared_off, info
+                        ),
+                        num_first_page_shared=num_first_page_shared,
+                        total_shared_entries=total_shared_entries,
+                        bits_objects_per_group=bits_objects_per_group,
+                        least_group_length=least_group_length,
+                        bits_delta_group_length=bits_delta_group_length,
+                    )
+                    shared_objects = tuple(
+                        SharedObjectHintEntry(
+                            index=idx,
+                            byte_length=group_lengths[idx],
+                            num_objects=group_obj_counts[idx],
+                            has_signature=sig_flags[idx],
+                        )
+                        for idx in range(total_shared_entries)
+                    )
+        except (EOFError, ValueError):
+            shared_header = None
+            shared_objects = ()
+
+    return PrimaryHintTable(
+        page_header=page_header,
+        pages=tuple(pages),
+        shared_header=shared_header,
+        shared_objects=shared_objects,
+        table_offsets=table_offsets,
+    )
 
 
 _PDF_DATE_RE = re.compile(
@@ -101,6 +524,10 @@ class PDFDocument:
         "_page_dicts",
         "_max_page_cache",
         "_security_handler",
+        "_linearization_checked",
+        "_linearization_info",
+        "_primary_hint_table_checked",
+        "_primary_hint_table",
     )
 
     def __init__(
@@ -147,6 +574,10 @@ class PDFDocument:
         self._page_dicts: OrderedDict[int, PDFDict] = OrderedDict()
         self._max_page_cache: int = max(0, max_page_cache)
         self._security_handler: Optional[SecurityHandler] = None
+        self._linearization_checked: bool = False
+        self._linearization_info: Optional[LinearizationInfo] = None
+        self._primary_hint_table_checked: bool = False
+        self._primary_hint_table: Optional[PrimaryHintTable] = None
 
         key_val = auth_key if auth_key else password
 
@@ -172,7 +603,123 @@ class PDFDocument:
         """Release cached pages, underlying PDF reader, and parser resources."""
         self._page_dicts.clear()
         self._page_refs = None
+        self._primary_hint_table = None
         self._resolver.close()
+
+    @property
+    def linearization(self) -> Optional[LinearizationInfo]:
+        """Parsed /Linearized dictionary metadata if present at the start of the file."""
+        if not self._linearization_checked:
+            self._linearization_checked = True
+            self._linearization_info = parse_linearization_dict(self._resolver.reader)
+        return self._linearization_info
+
+    @property
+    def is_linearized(self) -> bool:
+        """Return True if the document is a valid linearized (Fast Web View) PDF."""
+        lin = self.linearization
+        return lin is not None and lin.is_valid_length
+
+    @property
+    def primary_hint_table(self) -> Optional[PrimaryHintTable]:
+        """Lazily parse and return the primary hint stream table for linearized PDFs."""
+        if self._primary_hint_table_checked:
+            return self._primary_hint_table
+
+        self._primary_hint_table_checked = True
+        if not self.is_linearized:
+            return None
+
+        lin = self.linearization
+        if lin is None:
+            return None
+
+        hint_off = lin.primary_hint_offset
+        reader = self._resolver.reader
+        if hint_off <= 0 or hint_off >= reader.length:
+            return None
+
+        try:
+            sub = reader.sub_reader(hint_off, reader.length)
+            obj = PDFParser(sub).parse_object()
+            if not isinstance(obj, PDFIndirectObject) or not isinstance(
+                obj.value, PDFStream
+            ):
+                return None
+
+            stream = obj.value
+            decrypt_fn: Optional[Callable[[bytes], bytes]] = None
+            handler = self._security_handler
+            if handler is not None:
+                oid = obj.obj_id
+                gen = obj.generation
+
+                def _decrypt(
+                    raw_data: bytes, _oid: int = oid, _gen: int = gen
+                ) -> bytes:
+                    return handler.decrypt_data(
+                        raw_data, obj_id=_oid, gen=_gen, is_stream=True
+                    )
+
+                decrypt_fn = _decrypt
+
+            self._primary_hint_table = parse_primary_hint_stream(
+                stream, lin, resolver=self._resolver, decrypt_fn=decrypt_fn
+            )
+        except Exception:
+            self._primary_hint_table = None
+
+        return self._primary_hint_table
+
+    def locate_page_hint(self, page_index: int) -> Optional[PageHintEntry]:
+        """Return the decoded primary hint table entry for page_index, if available."""
+        hint_table = self.primary_hint_table
+        if hint_table is None:
+            return None
+        if 0 <= page_index < len(hint_table.pages):
+            return hint_table.pages[page_index]
+        return None
+
+    def _resolve_linearized_first_page(self) -> Optional[PDFDict]:
+        """Resolve the linearized first page directly via /O without walking /Kids."""
+        lin = self.linearization
+        if lin is None or not lin.is_valid_length:
+            return None
+
+        try:
+            page_obj = self._resolver.resolve_object(lin.first_page_obj_id)
+        except (PDFObjectError, PDFSyntaxError):
+            return None
+
+        if not isinstance(page_obj, PDFDict) or not self._is_leaf_page(page_obj):
+            return None
+
+        inherited: Dict[str, Any] = {}
+        seen_parents: Set[int] = {lin.first_page_obj_id}
+        parent_ref = page_obj.get("Parent")
+        while isinstance(parent_ref, PDFIndirectRef):
+            if parent_ref.obj_id in seen_parents:
+                break
+            seen_parents.add(parent_ref.obj_id)
+            try:
+                parent_obj = self._resolver.dereference(parent_ref)
+            except (PDFObjectError, PDFSyntaxError):
+                break
+            if not isinstance(parent_obj, PDFDict):
+                break
+            for attr in ("MediaBox", "CropBox", "Resources", "Rotate"):
+                if attr not in inherited and attr in parent_obj:
+                    inherited[attr] = parent_obj[attr]
+            parent_ref = parent_obj.get("Parent")
+
+        return self._apply_inherited(page_obj, inherited)
+
+    def get_first_page(self) -> PDFDict:
+        """Retrieve the linearized first page (/P, usually 0) using the fast path."""
+        lin = self.linearization
+        if lin is not None and lin.is_valid_length:
+            return self.get_page(lin.first_page_index)
+        return self.get_page(0)
 
     def __enter__(self) -> PDFDocument:
         """Context management entry."""
@@ -192,6 +739,12 @@ class PDFDocument:
         """Root document catalog dictionary (/Root)."""
         if self._catalog is None:
             root_ref = self.trailer.get("Root")
+            if root_ref is None and not self._resolver.is_reconstructed:
+                try:
+                    self._resolver.repair_xref_table()
+                except PDFSyntaxError:
+                    pass
+                root_ref = self.trailer.get("Root")
             if root_ref is None:
                 raise PDFSyntaxError("PDF trailer missing /Root catalog pointer")
             catalog_obj = self._resolver.dereference(root_ref)
@@ -237,6 +790,11 @@ class PDFDocument:
         if self._page_refs is not None:
             self._page_count_cache = len(self._page_refs)
             return self._page_count_cache
+
+        lin = self.linearization
+        if lin is not None and lin.is_valid_length and lin.page_count >= 0:
+            self._page_count_cache = lin.page_count
+            return lin.page_count
 
         pages_root = self._get_pages_root()
         raw_count = self._resolver.dereference(pages_root.get("Count"))
@@ -403,6 +961,16 @@ class PDFDocument:
             raise IndexError(
                 f"Page index {page_index} out of range (total pages: {total})"
             )
+
+        lin = self.linearization
+        if lin is not None and lin.is_valid_length and page_index == lin.first_page_index:
+            fast_page = self._resolve_linearized_first_page()
+            if fast_page is not None:
+                if self._max_page_cache > 0:
+                    while len(self._page_dicts) >= self._max_page_cache:
+                        self._page_dicts.popitem(last=False)
+                    self._page_dicts[page_index] = fast_page
+                return fast_page
 
         lazy_page = self._resolve_page_lazy(page_index)
         if lazy_page is not None:
