@@ -6,12 +6,19 @@
 
 **Python document conversion engine**
 
-`anyconvert` converts PDF documents into **DOCX**, **PPTX**, **ODT**, **ODP**, **TXT**, **SVG**, **HTML5**, **Markdown (GFM)**, **EPUB 3**, **RTF**, **Typst**, **LaTeX**, **JSON AST**, **CSV**, and **XLSX** using only the Python standard library.
+`anyconvert` is a universal, zero-dependency document conversion engine built strictly on the Python standard library. It converts **PDF**, **DOCX**, **HTML5**, **Markdown (GFM)**, **JSON AST**, and **images** (`.png`, `.jpeg`, `.webp`, `.bmp`, `.gif`, `.tiff`, or image folders) into **DOCX**, **PPTX**, **ODT**, **ODP**, **PDF**, **TXT**, **SVG**, **HTML5**, **Markdown (GFM)**, **EPUB 3**, **RTF**, **Typst**, **LaTeX**, **JSON AST**, **CSV**, and **XLSX**.
 
 ---
 
 ## Highlights
 
+- **Universal Bidirectional Converter Registry**:
+  - Unified hub-and-spoke (`source -> DocumentIR -> target`) and direct converter pipeline (`anyconvert.converters.ConverterRegistry`) with automatic format detection via extension and magic-byte sniffing.
+  - Built-in source readers for **PDF**, **Markdown (CommonMark + GFM)**, **DOCX**, **HTML5**, **JSON AST**, **in-memory `DocumentIR`**, and **standalone images / image folders** (`.png`, `.jpeg`, `.webp`, `.bmp`, `.gif`, `.tiff`) including direct multi-page **Image -> PDF 1.4** export.
+  - Introspect all registered routes via `anyconvert --list-converters` or `list_converters()`, and override input detection with `--from` / `--source-format`.
+- **Advanced Multilingual Typography & Zero-Copy Parsing**:
+  - Pure-Python UAX #9 bidirectional reordering (RTL/LTR), Arabic cursive joining and Presentation Forms shaping/unshaping, CJK classification and Kinsoku Shori line breaking, OpenType `GSUB`/`GPOS`/`kern`/`post` parsing, and cross-platform metric-compatible font fallback tables (`word/fontTable.xml`, ODF `<office:font-face-decls>`) with tracking/width micro-adjustments.
+  - Read-only `memoryview`-backed `ByteReader` and `PDFLexer` with precomputed 256-byte lookup tables, zero-copy string/stream slicing, bounded name intern caching, and arithmetic number parsing.
 - **Dual Layout Engines**:
   - **Canvas Mode (`--mode canvas`)**: 1:1 pixel-accurate positioning. Renders exact coordinates, font families, embedded images, and vector artwork (native DrawingML custom geometries in DOCX and PPTX, SVG paths in ODT/ODP, and CSS/SVG canvas in HTML5). Ideal for flyers, forms, annotated PDFs, and presentation slides (portrait, landscape, square, and widescreen).
   - **Flow Mode (`--mode flow`)**: Semantic reflowable document reconstruction. Automatically detects headings (`H1`–`H6`), bullet/numbered lists, tables, and reflowable paragraphs.
@@ -70,6 +77,7 @@
 | **Microsoft Excel** | `.xlsx` | Multi-sheet tables, shared strings, `<cols>`, `<mergeCell>` | Native SpreadsheetML workbook | ISO/IEC 29500-2 (OPC) |
 | **Scalable Vector Graphics** | `.svg` | Vertically stacked vector view | Individual SVG vector pages with curves & text | W3C SVG 1.1 |
 | **Standalone HTML5** | `.html` | Semantic `<article>`, `<p>`, `<table>` | Absolute coordinate `<div>` & `<svg>` canvas | W3C HTML5 (Offline Data URI) |
+| **PDF 1.4 (from Images)** | `.pdf` | Multi-page adaptive or fixed-size raster embedding | Exact image placement with `/SMask` alpha | ISO 32000-1 (PDF 1.4) |
 
 ---
 
@@ -96,25 +104,38 @@ pip install -e .
 `anyconvert` provides a standalone command-line tool:
 
 ```bash
-anyconvert [OPTIONS] INPUT_PDF
+anyconvert [OPTIONS] INPUT [EXTRA_INPUTS ...]
 ```
 
 ### Options
 
 | Flag | Argument | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `-f`, `--format` | `docx\|pptx\|odt\|odp\|txt\|svg\|html\|md\|epub\|rtf\|typst\|latex\|json\|csv\|xlsx` | Target document format | `docx` |
+| `--from`, `--source-format` | `FORMAT` | Explicit source format override (auto-detected by extension/magic bytes) | `None` |
+| `-f`, `--format` | `docx\|pptx\|odt\|odp\|txt\|svg\|html\|md\|epub\|rtf\|typst\|latex\|json\|csv\|xlsx\|pdf` | Target document format | `docx` |
 | `-o`, `--output` | `PATH` | Output destination file path | `{input_basename}.{ext}` |
 | `-m`, `--mode` | `flow\|canvas` | Layout reconstruction mode (`canvas` for 1:1 visual match) | `flow` |
 | `-p`, `--password` | `STRING` | Decryption password for encrypted PDFs | `""` |
 | `--extract-images` | `[DIR]` | Extract embedded images to `DIR` (defaults to `images/`) and link in Markdown, Typst, and LaTeX | `None` |
 | `--table-index` | `INDEX` | Extract only the N-th detected table (0-based index) | `None` |
 | `--export-tables-only` | | Export only detected tables (omit non-table prose or fallback text sheets) | `False` |
+| `--list-converters` | | List all registered source-to-target converter pipelines and exit | `False` |
 | `-v`, `--verbose` | | Enable diagnostic logging | `False` |
 | `--version` | | Print version and exit | |
 | `-h`, `--help` | | Show help message and exit | |
 
 ### CLI Examples
+
+**List Registered Converters & Bidirectional Conversions:**
+```bash
+anyconvert --list-converters
+anyconvert notes.md -f docx -o notes.docx
+anyconvert report.docx -f html -o report.html
+anyconvert page.html -f docx -o page.docx
+anyconvert scan1.png scan2.png -f docx -o scans.docx
+anyconvert ./screenshots -f pptx -o deck.pptx
+anyconvert scan1.png scan2.png -f pdf -o scans.pdf
+```
 
 **Export Document AST to Structured JSON (AI / RAG Pipelines):**
 ```bash
