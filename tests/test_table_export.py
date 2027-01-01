@@ -154,6 +154,31 @@ def test_table_to_grid_spans_and_nested_content() -> None:
     ]
 
 
+def test_repeated_multirow_headers_and_merge_offsets() -> None:
+    """Skip the full repeated header, keeping merged body cells on the right row."""
+
+    def page(number: int, label: str, value: str) -> DocumentPage:
+        table = Table(
+            rows=[
+                TableRow(cells=[_cell("Region", col_span=2)], is_header=True),
+                TableRow(cells=[_cell(label), _cell("Count")], is_header=True),
+                TableRow(cells=[_cell(value, col_span=2)]),
+            ],
+            col_widths=[100.0, 100.0],
+        )
+        return DocumentPage(number, 612.0, 792.0, blocks=[table])
+
+    doc = DocumentIR(pages=[page(1, "City", "A"), page(2, " CITY ", "B")])
+    table, = extract_tables_from_ir(doc)
+    assert table.rows == [["Region", ""], ["City", "Count"], ["A", ""], ["B", ""]]
+    assert table.merges == [(0, 0, 0, 1), (2, 0, 2, 1), (3, 0, 3, 1)]
+
+    # A different second heading means this is not a repeated header.
+    doc = DocumentIR(pages=[page(1, "City", "A"), page(2, "State", "B")])
+    table, = extract_tables_from_ir(doc)
+    assert table.rows[3:] == [["Region", ""], ["State", "Count"], ["B", ""]]
+
+
 def test_multipage_continuous_table_merging_and_indexing() -> None:
     """Verify continuous multi-page tables merge with header deduplication, while separated tables stay distinct."""
     tbl_p1 = Table(
