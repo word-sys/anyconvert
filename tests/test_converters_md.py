@@ -57,6 +57,27 @@ def test_parse_inline_markdown_styles_links_and_escapes() -> None:
     assert any(r.text == "https://auto.example" and r.is_underline for r in runs)
 
 
+@pytest.mark.parametrize("marker", ["```", "~~~"])
+def test_closing_fence_allows_trailing_whitespace(marker: str) -> None:
+    """Only a matching fence indented by at most three spaces ends the code block."""
+    source = f"{marker}text\nsample\n    {marker}\n{marker}more\n   {marker}{marker[0]} \t\n# Next"
+    blocks = markdown_to_document_ir(source).pages[0].blocks
+
+    assert len(blocks) == 2
+    code, heading = blocks
+    assert isinstance(code, Paragraph)
+    assert code.text == f"sample\n    {marker}\n{marker}more"
+    assert isinstance(heading, Paragraph)
+    assert heading.heading_level == HeadingLevel.H1
+    assert heading.text == "Next"
+
+
+def test_whitespace_after_fence_does_not_hide_following_paragraph() -> None:
+    """A tab after a closing marker must not absorb the following prose."""
+    blocks = markdown_to_document_ir("~~~\nexample\n~~~\t\nAfter").pages[0].blocks
+    assert [block.text for block in blocks if isinstance(block, Paragraph)] == ["example", "After"]
+
+
 def test_markdown_blocks_frontmatter_tables_lists_and_images(tmp_path: pathlib.Path) -> None:
     png_bytes = encode_rgb_png(4, 3, b"\xFF\x00\x00" * 12)
     img_file = tmp_path / "local.png"
