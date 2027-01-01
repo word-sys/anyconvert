@@ -65,6 +65,7 @@ _TABLE_HEADER_BG = Color(240, 243, 247)
 
 _ATX_HEADING_RE = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+[ \t]*)?$")
 _SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)$")
 _HR_RE = re.compile(r"^ {0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$")
 _PAGEBREAK_RE = re.compile(r"^ {0,3}<!--\s*pagebreak\s*-->[ \t]*$", re.IGNORECASE)
@@ -701,17 +702,12 @@ def markdown_to_document_ir(
         fence_m = _FENCE_OPEN_RE.match(line)
         if fence_m:
             fence = fence_m.group(1)
-            fence_char = fence[0]
-            fence_len = len(fence)
             code_lines: List[str] = []
             i += 1
             while i < n:
                 cand = lines[i]
-                stripped = cand.lstrip()
-                if (
-                    stripped.startswith(fence_char * fence_len)
-                    and not stripped.strip(fence_char)
-                ):
+                closer = _FENCE_CLOSE_RE.match(cand)
+                if closer and closer.group(1).startswith(fence):
                     i += 1
                     break
                 code_lines.append(cand)
