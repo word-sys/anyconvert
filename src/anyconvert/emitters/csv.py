@@ -212,7 +212,7 @@ def extract_tables_from_ir(
     When `merge_multipage=True`, a table starting at the top of page P+1 immediately
     following a table at the bottom of page P with matching column count and compatible
     column widths (or identical repeated header row) is merged into a single logical
-    ExtractedTable, deduplicating any repeated header row.
+    ExtractedTable, deduplicating repeated header rows.
 
     Args:
         doc_ir: Validated DocumentIR structure.
@@ -260,10 +260,18 @@ def extract_tables_from_ir(
                 )
                 widths_ok = _col_widths_compatible(prev_tbl.col_widths, col_widths)
                 if widths_ok or same_first_row:
-                    # Deduplicate repeated header row on continuation page
+                    # Compare the complete header before dropping any of its rows.
                     skip_rows = 0
-                    if same_first_row and (prev_tbl.header_row_count > 0 or hdr_count > 0):
+                    if same_first_row and max(prev_tbl.header_row_count, hdr_count) == 1:
+                        # Some sources mark a single header on just one page.
                         skip_rows = 1
+                    elif same_first_row and prev_tbl.header_row_count == hdr_count > 1:
+                        if all(
+                            _normalize_row_signature(prev_tbl.rows[i])
+                            == _normalize_row_signature(grid[i])
+                            for i in range(1, hdr_count)
+                        ):
+                            skip_rows = hdr_count
 
                     row_offset = prev_tbl.num_rows
                     appended_rows = grid[skip_rows:]
