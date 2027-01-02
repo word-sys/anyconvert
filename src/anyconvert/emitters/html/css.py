@@ -119,6 +119,29 @@ FLOW_MODE_CSS = """
   color: #1d4ed8;
 }
 
+.document-toc {
+  background-color: var(--color-table-stripe);
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  padding: 16px 24px;
+  margin-bottom: 24px;
+}
+
+.document-toc h2 {
+  font-size: 1.125rem;
+  margin-top: 0;
+  margin-bottom: 0.75em;
+}
+
+.document-toc ol {
+  margin-left: 1.5em;
+  margin-bottom: 0.25em;
+}
+
+.document-toc li {
+  margin-bottom: 0.25em;
+}
+
 .document-flow figure.flow-figure {
   margin: 1.5em auto;
   text-align: center;

@@ -25,6 +25,7 @@ from anyconvert.ir.model import (
     DocumentPage,
     HeadingLevel,
     ImageBlock,
+    OutlineItem,
     PageHeaderFooter,
     Paragraph,
     Table,
@@ -352,6 +353,55 @@ def _header_footer_to_dict(hf: Optional[PageHeaderFooter]) -> Optional[Dict[str,
     }
 
 
+def _outline_to_dict(item: OutlineItem, *, depth: int = 0) -> Dict[str, Any]:
+    if depth > _MAX_NESTING_DEPTH:
+        raise SerializationError(f"Exceeded maximum outline nesting depth ({_MAX_NESTING_DEPTH})")
+    return {
+        "title": item.title,
+        "level": int(item.level),
+        "page_number": int(item.page_number) if item.page_number is not None else None,
+        "top": float(item.top) if item.top is not None else None,
+        "uri": item.uri,
+        "is_open": bool(item.is_open),
+        "children": [_outline_to_dict(ch, depth=depth + 1) for ch in item.children],
+    }
+
+
+def _outline_from_dict(data: Any, path: str, *, depth: int = 0) -> OutlineItem:
+    if depth > _MAX_NESTING_DEPTH:
+        raise SerializationError(
+            f"Exceeded maximum outline nesting depth ({_MAX_NESTING_DEPTH}) at '{path}'"
+        )
+    obj = _require_mapping(data, path)
+    title = _require_str(obj.get("title", ""), f"{path}.title")
+    level = _require_int(obj.get("level", 1), f"{path}.level", min_val=1)
+    page_raw = obj.get("page_number")
+    page_number = (
+        _require_int(page_raw, f"{path}.page_number", min_val=1)
+        if page_raw is not None
+        else None
+    )
+    top_raw = obj.get("top")
+    top = _require_float(top_raw, f"{path}.top") if top_raw is not None else None
+    uri_raw = obj.get("uri")
+    uri = _require_str(uri_raw, f"{path}.uri") if uri_raw is not None else None
+    is_open = _require_bool(obj.get("is_open", True), f"{path}.is_open")
+    raw_children = _require_list(obj.get("children", []), f"{path}.children")
+    children = [
+        _outline_from_dict(ch, f"{path}.children[{idx}]", depth=depth + 1)
+        for idx, ch in enumerate(raw_children)
+    ]
+    return OutlineItem(
+        title=title,
+        level=level,
+        page_number=page_number,
+        top=top,
+        uri=uri,
+        is_open=is_open,
+        children=children,
+    )
+
+
 def _page_to_dict(page: DocumentPage, *, include_images: bool) -> Dict[str, Any]:
     return {
         "type": "page",
@@ -669,6 +719,7 @@ def document_ir_to_dict(
         "schema_version": JSON_AST_SCHEMA_VERSION,
         "type": "document",
         "metadata": metadata,
+        "outlines": [_outline_to_dict(item) for item in doc_ir.outlines],
         "pages": [_page_to_dict(p, include_images=include_images) for p in doc_ir.pages],
     }
 
@@ -711,10 +762,16 @@ def document_ir_from_dict(
         v_str = _require_str(v, f"$.metadata.{k_str}")
         metadata[k_str] = v_str
 
+    raw_outlines = _require_list(root.get("outlines", []), "$.outlines")
+    outlines = [
+        _outline_from_dict(item, f"$.outlines[{idx}]")
+        for idx, item in enumerate(raw_outlines)
+    ]
+
     raw_pages = _require_list(root.get("pages"), "$.pages")
     pages = [_page_from_dict(p, f"$.pages[{idx}]") for idx, p in enumerate(raw_pages)]
 
-    doc_ir = DocumentIR(pages=pages, metadata=metadata)
+    doc_ir = DocumentIR(pages=pages, metadata=metadata, outlines=outlines)
     if validate:
         validate_document_ir(doc_ir)
     return doc_ir

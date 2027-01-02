@@ -21,6 +21,7 @@ from anyconvert.ir.model import (
     DocumentPage,
     HeadingLevel,
     ImageBlock,
+    OutlineItem,
     Paragraph,
     Table,
     TableCell,
@@ -74,6 +75,9 @@ class FlowHTMLRenderer:
         """
         lines: List[str] = ['  <main class="document-flow">']
 
+        if doc_ir.outlines:
+            lines.append(self._render_outline_nav(doc_ir.outlines, indent="    "))
+
         for page_idx, page in enumerate(doc_ir.pages):
             page_num = page_idx + 1
             lines.append(f'    <article id="page-{page_num}" class="page-flow">')
@@ -99,6 +103,44 @@ class FlowHTMLRenderer:
 
         lines.append('  </main>')
         return "\n".join(lines)
+
+    def _render_outline_nav(
+        self,
+        outlines: Sequence[OutlineItem],
+        indent: str = "    ",
+    ) -> str:
+        """Render DocumentIR.outlines as a semantic HTML5 navigation TOC."""
+
+        def _is_safe_uri(uri: str) -> bool:
+            low = uri.strip().lower()
+            return low.startswith("http://") or low.startswith("https://") or low.startswith("mailto:")
+
+        def _render_list(items: Sequence[OutlineItem], cur_indent: str) -> List[str]:
+            out: List[str] = [f"{cur_indent}<ol>"]
+            for item in items:
+                label = xml_escape(item.title)
+                if item.page_number is not None:
+                    inner = f'<a href="#page-{item.page_number}">{label}</a>'
+                elif item.uri and _is_safe_uri(item.uri):
+                    inner = f'<a href="{xml_escape(item.uri.strip())}">{label}</a>'
+                else:
+                    inner = f"<span>{label}</span>"
+                if item.children:
+                    out.append(f"{cur_indent}  <li>{inner}")
+                    out.extend(_render_list(item.children, cur_indent + "    "))
+                    out.append(f"{cur_indent}  </li>")
+                else:
+                    out.append(f"{cur_indent}  <li>{inner}</li>")
+            out.append(f"{cur_indent}</ol>")
+            return out
+
+        nav_lines: List[str] = [
+            f'{indent}<nav class="document-toc" role="doc-toc" aria-label="Table of Contents">',
+            f"{indent}  <h2>Table of Contents</h2>",
+        ]
+        nav_lines.extend(_render_list(outlines, indent + "  "))
+        nav_lines.append(f"{indent}</nav>")
+        return "\n".join(nav_lines)
 
     def _render_blocks(self, blocks: Sequence[BlockNode], indent: str = "      ") -> List[str]:
         """Render a sequence of content blocks, grouping list items into <ul> or <ol>."""

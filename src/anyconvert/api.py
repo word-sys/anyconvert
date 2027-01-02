@@ -532,7 +532,8 @@ def pdf_to_document_ir(
         pages = _process_pages_sequential(doc, ir_builder, conv_mode)
 
     metadata = doc.get_metadata()
-    return ir_builder.build_document(pages, metadata=metadata)
+    outlines = doc.get_outlines()
+    return ir_builder.build_document(pages, metadata=metadata, outlines=outlines)
 
 
 def convert(

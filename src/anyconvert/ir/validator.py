@@ -13,6 +13,7 @@ from anyconvert.ir.model import (
     DocumentPage,
     HeadingLevel,
     ImageBlock,
+    OutlineItem,
     PageHeaderFooter,
     Paragraph,
     Table,
@@ -42,6 +43,46 @@ def validate_document_ir(doc_ir: DocumentIR) -> None:
 
     for idx, page in enumerate(doc_ir.pages):
         _validate_page(page, expected_page_num=idx + 1)
+
+    _validate_outline_items(doc_ir.outlines, depth=0)
+
+
+_MAX_OUTLINE_VALIDATION_DEPTH = 32
+
+
+def _validate_outline_items(items: list[OutlineItem], depth: int = 0) -> None:
+    """Recursively validate hierarchical OutlineItem nodes."""
+    if depth > _MAX_OUTLINE_VALIDATION_DEPTH:
+        raise IRValidationError(
+            f"Outline tree exceeds maximum nesting depth ({_MAX_OUTLINE_VALIDATION_DEPTH})"
+        )
+    if not isinstance(items, list):
+        raise IRValidationError(
+            f"DocumentIR.outlines must be a list, got {type(items).__name__}"
+        )
+    for idx, item in enumerate(items):
+        if not isinstance(item, OutlineItem):
+            raise IRValidationError(
+                f"Outline item #{idx} must be OutlineItem, got {type(item).__name__}"
+            )
+        if not isinstance(item.title, str):
+            raise IRValidationError(
+                f"Outline item #{idx} title must be str, got {type(item.title).__name__}"
+            )
+        if isinstance(item.level, bool) or not isinstance(item.level, int) or item.level < 1:
+            raise IRValidationError(
+                f"Outline item #{idx} level must be an integer >= 1, got {item.level!r}"
+            )
+        if item.page_number is not None and (
+            isinstance(item.page_number, bool)
+            or not isinstance(item.page_number, int)
+            or item.page_number < 1
+        ):
+            raise IRValidationError(
+                f"Outline item #{idx} page_number must be >= 1 when set, got {item.page_number!r}"
+            )
+        if item.children:
+            _validate_outline_items(item.children, depth=depth + 1)
 
 
 def _validate_page(page: DocumentPage, expected_page_num: int) -> None:

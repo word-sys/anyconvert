@@ -279,11 +279,25 @@ class DocumentPage:
 
 
 @dataclass(slots=True)
+class OutlineItem:
+    """A node in a hierarchical document outline (table of contents / bookmark tree)."""
+
+    title: str
+    level: int = 1
+    page_number: Optional[int] = None
+    top: Optional[float] = None
+    uri: Optional[str] = None
+    is_open: bool = True
+    children: List[OutlineItem] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class DocumentIR:
     """Root container representing the entire document in Intermediate Representation."""
 
     pages: List[DocumentPage] = field(default_factory=list)
     metadata: Dict[str, str] = field(default_factory=dict)
+    outlines: List[OutlineItem] = field(default_factory=list)
 
     def to_dict(
         self,
@@ -358,6 +372,7 @@ __all__ = [
     "BlockNode",
     "PageHeaderFooter",
     "DocumentPage",
+    "OutlineItem",
     "DocumentIR",
     "detect_image_format",
 ]

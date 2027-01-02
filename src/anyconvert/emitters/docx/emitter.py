@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from typing import Dict, List, Optional, Sequence, Set, Union
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 import zipfile
 
 from anyconvert.common.color import Color
@@ -38,6 +38,7 @@ from anyconvert.ir.model import (
     DocumentPage,
     HeadingLevel,
     ImageBlock,
+    OutlineItem,
     PageHeaderFooter,
     Paragraph,
     Table,
@@ -93,6 +94,20 @@ _HEADING_STYLE_MAP: Dict[HeadingLevel, str] = {
     HeadingLevel.H5: "Heading5",
     HeadingLevel.H6: "Heading6",
 }
+
+
+def _flatten_outlines(outlines: Sequence[OutlineItem]) -> List[OutlineItem]:
+    """Flatten hierarchical OutlineItem tree in pre-order traversal."""
+    flat: List[OutlineItem] = []
+
+    def _visit(items: Sequence[OutlineItem]) -> None:
+        for item in items:
+            flat.append(item)
+            if item.children:
+                _visit(item.children)
+
+    _visit(outlines)
+    return flat
 
 
 class DocxEmitter(BaseEmitter):
@@ -166,8 +181,59 @@ class DocxEmitter(BaseEmitter):
         # 4. Generate word/document.xml content
         body_xml_lines: List[str] = []
 
+        # Index PDF outline/bookmark items by 1-based target page number
+        outlines_by_page: Dict[int, List[OutlineItem]] = {}
+        if doc_ir.outlines:
+            for item in _flatten_outlines(doc_ir.outlines):
+                if item.page_number is not None and item.title.strip():
+                    outlines_by_page.setdefault(item.page_number, []).append(item)
+        bookmark_counter = 1
+
         total_pages = len(doc_ir.pages)
         for page_idx, page in enumerate(doc_ir.pages):
+            page_num = page.page_number if page.page_number > 0 else page_idx + 1
+            pending_outlines = list(outlines_by_page.get(page_num, []))
+            matched_para_overrides: Dict[int, Tuple[int, Tuple[int, str]]] = {}
+
+            if pending_outlines:
+                remaining_outlines: List[OutlineItem] = []
+                used_para_indices: Set[int] = set()
+                for item in pending_outlines:
+                    norm_title = item.title.strip().lower()
+                    matched_idx: Optional[int] = None
+                    for b_idx, blk in enumerate(page.blocks):
+                        if (
+                            b_idx not in used_para_indices
+                            and isinstance(blk, Paragraph)
+                            and blk.text.strip().lower() == norm_title
+                        ):
+                            matched_idx = b_idx
+                            break
+                    if matched_idx is not None:
+                        used_para_indices.add(matched_idx)
+                        lvl = max(1, min(6, item.level))
+                        bm_id = bookmark_counter
+                        bookmark_counter += 1
+                        bm_name = f"_bm_{bm_id}"
+                        matched_para_overrides[matched_idx] = (lvl, (bm_id, bm_name))
+                    else:
+                        remaining_outlines.append(item)
+
+                # Emit anchor heading paragraphs for outline items without a matching paragraph
+                for item in remaining_outlines:
+                    lvl = max(1, min(6, item.level))
+                    bm_id = bookmark_counter
+                    bookmark_counter += 1
+                    bm_name = f"_bm_{bm_id}"
+                    body_xml_lines.append(
+                        self._render_outline_anchor_paragraph(
+                            title=item.title,
+                            level=lvl,
+                            bookmark_id=bm_id,
+                            bookmark_name=bm_name,
+                        )
+                    )
+
             if mode == ConversionMode.CANVAS:
                 # Group vector blocks into a single zero-spacing paragraph with behindDoc="1" drawings
                 vector_runs: List[str] = []
@@ -184,8 +250,9 @@ class DocxEmitter(BaseEmitter):
                         + "".join(vector_runs)
                         + "    </w:p>"
                     )
-                for block in page.blocks:
+                for b_idx, block in enumerate(page.blocks):
                     if not isinstance(block, VectorBlock):
+                        ov = matched_para_overrides.get(b_idx)
                         b_xml = self._render_block(
                             block=block,
                             pkg=pkg,
@@ -195,13 +262,16 @@ class DocxEmitter(BaseEmitter):
                             mode=mode,
                             page_width=page.width,
                             page_blocks=page.blocks,
+                            outline_level_override=ov[0] if ov else None,
+                            bookmark=ov[1] if ov else None,
                         )
                         if b_xml:
                             body_xml_lines.append(b_xml)
                         image_counter = pkg_images_count(pkg) + 1
             else:
                 # Page content blocks
-                for block in page.blocks:
+                for b_idx, block in enumerate(page.blocks):
+                    ov = matched_para_overrides.get(b_idx)
                     b_xml = self._render_block(
                         block=block,
                         pkg=pkg,
@@ -211,6 +281,8 @@ class DocxEmitter(BaseEmitter):
                         mode=mode,
                         page_width=page.width,
                         page_blocks=page.blocks,
+                        outline_level_override=ov[0] if ov else None,
+                        bookmark=ov[1] if ov else None,
                     )
                     if b_xml:
                         body_xml_lines.append(b_xml)
@@ -319,6 +391,8 @@ class DocxEmitter(BaseEmitter):
         mode: ConversionMode,
         page_width: float = 612.0,
         page_blocks: Optional[Sequence[BlockNode]] = None,
+        outline_level_override: Optional[int] = None,
+        bookmark: Optional[Tuple[int, str]] = None,
     ) -> str:
         """Render a single BlockNode to WordprocessingML XML string."""
         if isinstance(block, Paragraph):
@@ -328,6 +402,8 @@ class DocxEmitter(BaseEmitter):
                 mode=mode,
                 page_width=page_width,
                 page_blocks=page_blocks,
+                outline_level_override=outline_level_override,
+                bookmark=bookmark,
             )
         elif isinstance(block, Table):
             return self._render_table(block, used_fonts=used_fonts)
@@ -345,6 +421,29 @@ class DocxEmitter(BaseEmitter):
             return render_vector_block_flow(block, shape_id, page_width)
         return ""
 
+    def _render_outline_anchor_paragraph(
+        self,
+        title: str,
+        level: int,
+        bookmark_id: int,
+        bookmark_name: str,
+    ) -> str:
+        """Emit a Word Navigation Pane heading bookmark anchor paragraph."""
+        lvl = max(1, min(6, level))
+        style_name = f"Heading{lvl}"
+        esc_title = xml_escape(title)
+        return (
+            "    <w:p>\n"
+            "      <w:pPr>\n"
+            f'        <w:pStyle w:val="{style_name}"/>\n'
+            f'        <w:outlineLvl w:val="{lvl - 1}"/>\n'
+            "      </w:pPr>\n"
+            f'      <w:bookmarkStart w:id="{bookmark_id}" w:name="{xml_escape(bookmark_name)}"/>\n'
+            f'      <w:r><w:t xml:space="preserve">{esc_title}</w:t></w:r>\n'
+            f'      <w:bookmarkEnd w:id="{bookmark_id}"/>\n'
+            "    </w:p>"
+        )
+
     def _render_paragraph(
         self,
         p: Paragraph,
@@ -352,14 +451,21 @@ class DocxEmitter(BaseEmitter):
         mode: ConversionMode,
         page_width: float = 612.0,
         page_blocks: Optional[Sequence[BlockNode]] = None,
+        outline_level_override: Optional[int] = None,
+        bookmark: Optional[Tuple[int, str]] = None,
     ) -> str:
         """Render a DIR Paragraph to <w:p>."""
         p_pr_elements: List[str] = []
 
-        # 1. Heading style (sequence #1)
+        effective_outline_lvl: Optional[int] = None
         if p.heading_level and p.heading_level in _HEADING_STYLE_MAP:
             style_name = _HEADING_STYLE_MAP[p.heading_level]
             p_pr_elements.append(f'      <w:pStyle w:val="{style_name}"/>')
+            effective_outline_lvl = p.heading_level.value
+        elif outline_level_override is not None:
+            lvl = max(1, min(6, outline_level_override))
+            p_pr_elements.append(f'      <w:pStyle w:val="Heading{lvl}"/>')
+            effective_outline_lvl = lvl
 
         # 2. Canvas mode absolute frame placement (sequence #5)
         if mode == ConversionMode.CANVAS and p.bbox is not None:
@@ -432,7 +538,11 @@ class DocxEmitter(BaseEmitter):
         if jc_val != "left":
             p_pr_elements.append(f'      <w:jc w:val="{jc_val}"/>')
 
-        is_heading = bool(p.heading_level and p.heading_level in _HEADING_STYLE_MAP)
+        # 7. Outline level (sequence #33) for Word Navigation Pane when bound to a bookmark
+        if outline_level_override is not None and effective_outline_lvl is not None:
+            p_pr_elements.append(f'      <w:outlineLvl w:val="{effective_outline_lvl - 1}"/>')
+
+        is_heading = bool(effective_outline_lvl is not None)
         runs_xml: List[str] = []
         for run in p.runs:
             runs_xml.append(self._render_run(run, used_fonts=used_fonts, is_heading=is_heading))
@@ -440,6 +550,15 @@ class DocxEmitter(BaseEmitter):
         p_pr_str = ""
         if p_pr_elements:
             p_pr_str = "    <w:pPr>\n" + "\n".join(p_pr_elements) + "\n    </w:pPr>\n"
+
+        if bookmark is not None:
+            bm_id, bm_name = bookmark
+            return (
+                f"    <w:p>\n{p_pr_str}"
+                f'      <w:bookmarkStart w:id="{bm_id}" w:name="{xml_escape(bm_name)}"/>\n'
+                + "\n".join(runs_xml)
+                + f'\n      <w:bookmarkEnd w:id="{bm_id}"/>\n    </w:p>'
+            )
 
         return f"    <w:p>\n{p_pr_str}" + "\n".join(runs_xml) + "\n    </w:p>"
 

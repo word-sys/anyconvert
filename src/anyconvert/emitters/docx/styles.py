@@ -474,6 +474,7 @@ def build_default_styles_xml() -> bytes:
     <w:pPr>
       <w:keepNext/>
       <w:spacing w:before="240" w:after="120"/>
+      <w:outlineLvl w:val="0"/>
     </w:pPr>
     <w:rPr>
       <w:b/>
@@ -491,6 +492,7 @@ def build_default_styles_xml() -> bytes:
     <w:pPr>
       <w:keepNext/>
       <w:spacing w:before="200" w:after="100"/>
+      <w:outlineLvl w:val="1"/>
     </w:pPr>
     <w:rPr>
       <w:b/>
@@ -508,6 +510,7 @@ def build_default_styles_xml() -> bytes:
     <w:pPr>
       <w:keepNext/>
       <w:spacing w:before="160" w:after="80"/>
+      <w:outlineLvl w:val="2"/>
     </w:pPr>
     <w:rPr>
       <w:b/>
@@ -525,6 +528,7 @@ def build_default_styles_xml() -> bytes:
     <w:pPr>
       <w:keepNext/>
       <w:spacing w:before="120" w:after="60"/>
+      <w:outlineLvl w:val="3"/>
     </w:pPr>
     <w:rPr>
       <w:b/>
@@ -542,6 +546,7 @@ def build_default_styles_xml() -> bytes:
     <w:pPr>
       <w:keepNext/>
       <w:spacing w:before="100" w:after="50"/>
+      <w:outlineLvl w:val="4"/>
     </w:pPr>
     <w:rPr>
       <w:b/>
@@ -559,6 +564,7 @@ def build_default_styles_xml() -> bytes:
     <w:pPr>
       <w:keepNext/>
       <w:spacing w:before="80" w:after="40"/>
+      <w:outlineLvl w:val="5"/>
     </w:pPr>
     <w:rPr>
       <w:i/>

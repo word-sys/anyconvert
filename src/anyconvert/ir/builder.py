@@ -19,6 +19,7 @@ from anyconvert.ir.model import (
     DocumentPage,
     HeadingLevel as DIRHeadingLevel,
     ImageBlock,
+    OutlineItem,
     PageHeaderFooter,
     Paragraph,
     Table,
@@ -583,12 +584,14 @@ class DocumentIRBuilder:
         self,
         pages: Sequence[DocumentPage],
         metadata: Optional[Dict[str, str]] = None,
+        outlines: Optional[Sequence[OutlineItem]] = None,
     ) -> DocumentIR:
         """Combine structured pages into a validated DocumentIR hierarchy.
 
         Args:
             pages: Sequence of DocumentPage instances.
             metadata: Document metadata dictionary (Title, Author, Subject, etc.).
+            outlines: Optional hierarchical outline / bookmark tree.
 
         Returns:
             Validated DocumentIR container.
@@ -602,6 +605,7 @@ class DocumentIRBuilder:
         doc_ir = DocumentIR(
             pages=list(pages),
             metadata=metadata if metadata is not None else {},
+            outlines=list(outlines) if outlines is not None else [],
         )
 
         validate_document_ir(doc_ir)

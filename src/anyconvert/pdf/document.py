@@ -20,6 +20,7 @@ from anyconvert.exceptions import (
     PDFSecurityError,
     PDFSyntaxError,
 )
+from anyconvert.ir.model import OutlineItem
 from anyconvert.pdf.crypto.handler import SecurityHandler
 from anyconvert.pdf.parser import (
     PDFArray,
@@ -39,6 +40,8 @@ from anyconvert.pdf.xref import XRefResolver
 
 MAX_PAGE_TREE_DEPTH: int = 64
 MAX_TRUSTED_PAGE_COUNT: int = 100_000
+MAX_OUTLINE_DEPTH: int = 32
+MAX_OUTLINE_ITEMS: int = 10_000
 
 
 _HINT_TABLE_KEYS: Tuple[str, ...] = ("S", "T", "O", "A", "E", "V", "I", "C", "L", "R", "B")
@@ -1205,3 +1208,388 @@ class PDFDocument:
                 out_chunks.append(raw_fallback)
 
         return b"\n".join(out_chunks)
+
+    def _decode_pdf_text(
+        self,
+        raw_val: Any,
+        enclosing_ref: Optional[Tuple[int, int]] = None,
+    ) -> str:
+        """Dereference, decrypt if needed, and decode a PDF string or name to text."""
+        obj_ref = enclosing_ref
+        v: Any = raw_val
+        if isinstance(raw_val, PDFIndirectRef):
+            obj_ref = (raw_val.obj_id, raw_val.generation)
+            try:
+                v = self._resolver.dereference(raw_val)
+            except (PDFObjectError, PDFSyntaxError):
+                return ""
+        if v is None or isinstance(v, PDFNull):
+            return ""
+        if isinstance(v, (PDFString, PDFHexString)):
+            if self._security_handler is not None and obj_ref is not None:
+                try:
+                    dec_bytes = self._security_handler.decrypt_data(
+                        v.as_bytes(),
+                        obj_id=obj_ref[0],
+                        gen=obj_ref[1],
+                        is_stream=False,
+                    )
+                    v = PDFString(value=dec_bytes)
+                except Exception:
+                    pass
+            return str(v.as_text()).strip("\x00").strip()
+        if isinstance(v, PDFName):
+            return v.name.strip("\x00").strip()
+        if isinstance(v, str):
+            return v.strip("\x00").strip()
+        if isinstance(v, bytes):
+            return v.decode("latin-1", errors="replace").strip("\x00").strip()
+        return str(v).strip("\x00").strip()
+
+    def _build_page_obj_id_map(self) -> Dict[int, int]:
+        """Map each leaf /Page indirect object ID to its 1-based page number."""
+        mapping: Dict[int, int] = {}
+        try:
+            pages_root = self._get_pages_root()
+        except (PDFError, PDFSyntaxError):
+            return mapping
+
+        visited: Set[int] = set()
+        pages_root_ref = self.catalog.get("Pages")
+        if isinstance(pages_root_ref, PDFIndirectRef):
+            visited.add(pages_root_ref.obj_id)
+
+        next_page_num = [1]
+
+        def _walk(node: PDFDict, node_obj_id: Optional[int], depth: int) -> None:
+            if depth > MAX_PAGE_TREE_DEPTH:
+                return
+            if self._is_leaf_page(node):
+                if node_obj_id is not None and node_obj_id not in mapping:
+                    mapping[node_obj_id] = next_page_num[0]
+                next_page_num[0] += 1
+                return
+            try:
+                kids = self._resolver.dereference(node.get("Kids"))
+            except (PDFObjectError, PDFSyntaxError):
+                return
+            if not isinstance(kids, (list, PDFArray)):
+                return
+            for kid_ref in kids:
+                kid_oid: Optional[int] = None
+                if isinstance(kid_ref, PDFIndirectRef):
+                    if kid_ref.obj_id in visited:
+                        continue
+                    visited.add(kid_ref.obj_id)
+                    kid_oid = kid_ref.obj_id
+                try:
+                    kid_obj = self._resolver.dereference(kid_ref)
+                except (PDFObjectError, PDFSyntaxError):
+                    continue
+                if isinstance(kid_obj, PDFDict):
+                    _walk(kid_obj, kid_oid, depth + 1)
+
+        root_oid = pages_root_ref.obj_id if isinstance(pages_root_ref, PDFIndirectRef) else None
+        _walk(pages_root, root_oid, 0)
+        return mapping
+
+    def _lookup_name_tree_dest(
+        self,
+        node: PDFDict,
+        target_name: str,
+        visited: Set[int],
+        depth: int,
+    ) -> Any:
+        """Recursively look up target_name in a PDF /Names -> /Dests name tree."""
+        if depth > MAX_OUTLINE_DEPTH:
+            return None
+
+        limits = node.get("Limits")
+        if limits is not None:
+            try:
+                limits_arr = self._resolver.dereference(limits)
+            except (PDFObjectError, PDFSyntaxError):
+                limits_arr = None
+            if isinstance(limits_arr, (list, PDFArray)) and len(limits_arr) >= 2:
+                lo = self._decode_pdf_text(limits_arr[0])
+                hi = self._decode_pdf_text(limits_arr[1])
+                if lo and hi and (target_name < lo or target_name > hi):
+                    return None
+
+        names_raw = node.get("Names")
+        if names_raw is not None:
+            try:
+                names_arr = self._resolver.dereference(names_raw)
+            except (PDFObjectError, PDFSyntaxError):
+                names_arr = None
+            if isinstance(names_arr, (list, PDFArray)):
+                for idx in range(0, len(names_arr) - 1, 2):
+                    key_str = self._decode_pdf_text(names_arr[idx])
+                    if key_str == target_name:
+                        return names_arr[idx + 1]
+
+        kids_raw = node.get("Kids")
+        if kids_raw is not None:
+            try:
+                kids_arr = self._resolver.dereference(kids_raw)
+            except (PDFObjectError, PDFSyntaxError):
+                kids_arr = None
+            if isinstance(kids_arr, (list, PDFArray)):
+                for kid_ref in kids_arr:
+                    kid_key = (
+                        kid_ref.obj_id
+                        if isinstance(kid_ref, PDFIndirectRef)
+                        else id(kid_ref)
+                    )
+                    if kid_key in visited:
+                        continue
+                    visited.add(kid_key)
+                    try:
+                        kid_obj = self._resolver.dereference(kid_ref)
+                    except (PDFObjectError, PDFSyntaxError):
+                        continue
+                    if isinstance(kid_obj, PDFDict):
+                        found = self._lookup_name_tree_dest(
+                            kid_obj, target_name, visited, depth + 1
+                        )
+                        if found is not None:
+                            return found
+
+        return None
+
+    def _lookup_named_destination(self, name: str) -> Any:
+        """Resolve a named destination from PDF 1.1 /Dests or PDF 1.2+ /Names/Dests."""
+        if not name:
+            return None
+
+        # 1. PDF 1.1 Catalog /Dests dictionary
+        dests_raw = self.catalog.get("Dests")
+        if dests_raw is not None:
+            try:
+                dests_obj = self._resolver.dereference(dests_raw)
+            except (PDFObjectError, PDFSyntaxError):
+                dests_obj = None
+            if isinstance(dests_obj, PDFDict):
+                if name in dests_obj:
+                    return dests_obj.get(name)
+                stripped = name.lstrip("/")
+                if stripped in dests_obj:
+                    return dests_obj.get(stripped)
+
+        # 2. PDF 1.2+ Catalog /Names -> /Dests name tree
+        names_raw = self.catalog.get("Names")
+        if names_raw is not None:
+            try:
+                names_dict = self._resolver.dereference(names_raw)
+            except (PDFObjectError, PDFSyntaxError):
+                names_dict = None
+            if isinstance(names_dict, PDFDict) and "Dests" in names_dict:
+                try:
+                    dests_tree = self._resolver.dereference(names_dict.get("Dests"))
+                except (PDFObjectError, PDFSyntaxError):
+                    dests_tree = None
+                if isinstance(dests_tree, PDFDict):
+                    return self._lookup_name_tree_dest(dests_tree, name, set(), 0)
+
+        return None
+
+    def _resolve_destination(
+        self,
+        dest_obj: Any,
+        page_obj_map: Dict[int, int],
+        total_pages: int,
+    ) -> Tuple[Optional[int], Optional[float]]:
+        """Resolve a PDF explicit or named destination to (1-based page_number, top_pt)."""
+        if dest_obj is None:
+            return None, None
+
+        try:
+            dest = self._resolver.dereference(dest_obj)
+        except (PDFObjectError, PDFSyntaxError):
+            return None, None
+
+        # Follow named destination lookup once
+        if isinstance(dest, (PDFName, PDFString, PDFHexString, str)):
+            name_str = self._decode_pdf_text(dest)
+            named_val = self._lookup_named_destination(name_str)
+            if named_val is None:
+                return None, None
+            try:
+                dest = self._resolver.dereference(named_val)
+            except (PDFObjectError, PDFSyntaxError):
+                return None, None
+
+        # Unwrap destination dictionary { /D [...] }
+        if isinstance(dest, PDFDict) and "D" in dest:
+            try:
+                dest = self._resolver.dereference(dest.get("D"))
+            except (PDFObjectError, PDFSyntaxError):
+                return None, None
+
+        if not isinstance(dest, (list, PDFArray)) or len(dest) == 0:
+            return None, None
+
+        page_ref = dest[0]
+        page_num: Optional[int] = None
+        if isinstance(page_ref, PDFIndirectRef):
+            page_num = page_obj_map.get(page_ref.obj_id)
+        elif isinstance(page_ref, int) and not isinstance(page_ref, bool):
+            if 0 <= page_ref < total_pages:
+                page_num = page_ref + 1
+
+        if page_num is not None and (page_num < 1 or (total_pages > 0 and page_num > total_pages)):
+            page_num = None
+
+        top_val: Optional[float] = None
+        if len(dest) >= 2:
+            try:
+                fit_obj = self._resolver.dereference(dest[1])
+            except (PDFObjectError, PDFSyntaxError):
+                fit_obj = None
+            fit_name = (
+                fit_obj.name
+                if isinstance(fit_obj, PDFName)
+                else (str(fit_obj).lstrip("/") if fit_obj is not None else "")
+            )
+            raw_top: Any = None
+            if fit_name == "XYZ" and len(dest) >= 4:
+                raw_top = dest[3]
+            elif fit_name in ("FitH", "FitBH") and len(dest) >= 3:
+                raw_top = dest[2]
+            elif fit_name == "FitR" and len(dest) >= 6:
+                raw_top = dest[5]
+            if raw_top is not None:
+                try:
+                    raw_top = self._resolver.dereference(raw_top)
+                except (PDFObjectError, PDFSyntaxError):
+                    raw_top = None
+                if isinstance(raw_top, (int, float)) and not isinstance(raw_top, bool):
+                    top_val = float(raw_top)
+
+        return page_num, top_val
+
+    def get_outlines(self) -> List[OutlineItem]:
+        """Extract the PDF /Outlines bookmark tree as a list of OutlineItem nodes."""
+        outlines_raw = self.catalog.get("Outlines")
+        if outlines_raw is None:
+            return []
+        try:
+            outlines_root = self._resolver.dereference(outlines_raw)
+        except (PDFObjectError, PDFSyntaxError):
+            return []
+        if not isinstance(outlines_root, PDFDict):
+            return []
+
+        first_ref = outlines_root.get("First")
+        if first_ref is None:
+            return []
+
+        page_obj_map = self._build_page_obj_id_map()
+        total_pages = len(page_obj_map) if page_obj_map else self.page_count
+        visited: Set[int] = set()
+        if isinstance(outlines_raw, PDFIndirectRef):
+            visited.add(outlines_raw.obj_id)
+        seen_count = [0]
+
+        def _walk_level(start_ref: Any, level: int) -> List[OutlineItem]:
+            if level > MAX_OUTLINE_DEPTH or start_ref is None:
+                return []
+            items: List[OutlineItem] = []
+            curr_ref: Any = start_ref
+            while curr_ref is not None and seen_count[0] < MAX_OUTLINE_ITEMS:
+                ref_tuple: Optional[Tuple[int, int]] = None
+                if isinstance(curr_ref, PDFIndirectRef):
+                    if curr_ref.obj_id in visited:
+                        break
+                    visited.add(curr_ref.obj_id)
+                    ref_tuple = (curr_ref.obj_id, curr_ref.generation)
+                    try:
+                        node = self._resolver.dereference(curr_ref)
+                    except (PDFObjectError, PDFSyntaxError):
+                        break
+                elif isinstance(curr_ref, PDFDict):
+                    node_key = id(curr_ref)
+                    if node_key in visited:
+                        break
+                    visited.add(node_key)
+                    node = curr_ref
+                else:
+                    break
+
+                if not isinstance(node, PDFDict):
+                    break
+
+                seen_count[0] += 1
+                title = self._decode_pdf_text(node.get("Title"), enclosing_ref=ref_tuple)
+                page_num: Optional[int] = None
+                top: Optional[float] = None
+                uri: Optional[str] = None
+
+                if "Dest" in node:
+                    page_num, top = self._resolve_destination(
+                        node.get("Dest"), page_obj_map, total_pages
+                    )
+                elif "A" in node:
+                    action_raw = node.get("A")
+                    action_ref_tuple = (
+                        (action_raw.obj_id, action_raw.generation)
+                        if isinstance(action_raw, PDFIndirectRef)
+                        else ref_tuple
+                    )
+                    try:
+                        action_obj = self._resolver.dereference(action_raw)
+                    except (PDFObjectError, PDFSyntaxError):
+                        action_obj = None
+                    if isinstance(action_obj, PDFDict):
+                        try:
+                            s_obj = self._resolver.dereference(action_obj.get("S"))
+                        except (PDFObjectError, PDFSyntaxError):
+                            s_obj = None
+                        s_name = (
+                            s_obj.name
+                            if isinstance(s_obj, PDFName)
+                            else (str(s_obj).lstrip("/") if s_obj is not None else "")
+                        )
+                        if s_name == "GoTo" and "D" in action_obj:
+                            page_num, top = self._resolve_destination(
+                                action_obj.get("D"), page_obj_map, total_pages
+                            )
+                        elif s_name == "URI" and "URI" in action_obj:
+                            decoded_uri = self._decode_pdf_text(
+                                action_obj.get("URI"), enclosing_ref=action_ref_tuple
+                            )
+                            if decoded_uri:
+                                uri = decoded_uri
+
+                raw_count = node.get("Count")
+                try:
+                    count_val = self._resolver.dereference(raw_count) if raw_count is not None else None
+                except (PDFObjectError, PDFSyntaxError):
+                    count_val = None
+                is_open = not (
+                    isinstance(count_val, int)
+                    and not isinstance(count_val, bool)
+                    and count_val < 0
+                )
+
+                children: List[OutlineItem] = []
+                if "First" in node and level < MAX_OUTLINE_DEPTH:
+                    children = _walk_level(node.get("First"), level + 1)
+
+                if title or children:
+                    items.append(
+                        OutlineItem(
+                            title=title,
+                            level=level,
+                            page_number=page_num,
+                            top=top,
+                            uri=uri,
+                            is_open=is_open,
+                            children=children,
+                        )
+                    )
+
+                curr_ref = node.get("Next")
+            return items
+
+        return _walk_level(first_ref, 1)
